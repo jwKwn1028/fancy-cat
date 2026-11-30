@@ -146,6 +146,16 @@ In tmux, allow Ctrl+click through to mouse-aware applications:
 bind -n C-MouseDown1Pane if -F -t = '#{mouse_any_flag}' { send-keys -M } { swap-pane -s @ }
 ```
 
+A hidden split can come back blank; SIGWINCH resends its images:
+
+```tmux
+set -g @fancy_cat_refresh 'for t in $(tmux list-panes -t "#{window_id}" -F "##{s|^/dev/||:pane_tty}"); do pkill -WINCH -x -t "$t" fancy-cat; done; true'
+set-hook -g session-window-changed { run-shell -b '#{E:@fancy_cat_refresh}' }
+set-hook -g client-attached { run-shell -b '#{E:@fancy_cat_refresh}' }
+set-hook -g client-session-changed { run-shell -b '#{E:@fancy_cat_refresh}' }
+set-hook -g after-resize-pane { run-shell -b '#{E:@fancy_cat_refresh}' }
+```
+
 ## Live Preview
 
 `--listen SOCKET` accepts navigation from hxp or another local editor:

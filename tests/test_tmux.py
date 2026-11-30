@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -189,6 +190,25 @@ with tempfile.TemporaryDirectory(prefix="fancy-cat-tmux-test-") as directory:
         tmux("select-window", "-t", "viewer:0")
         term.pump(0.6)
 
+        # Hidden panes lose uploads; only the active pane gets focus-in.
+        viewer = "exec " + shlex.join([BINARY, PDF])
+        tmux("new-session", "-d", "-s", "split", "sleep 30")
+        tmux("new-window", "-d", "-t", "split:1", viewer)
+        tmux("split-window", "-d", "-h", "-t", "split:1.0", viewer)
+        tmux("switch-client", "-t", "split")
+        term.pump(1.5)
+        tmux("select-window", "-t", "split:1")
+        term.pump(0.6)
+        shown = set(term.images)
+        term.pump(0.4)
+        assert set(term.images) == shown, "the inactive split sent images without a signal"
+        os.kill(int(tmux("display-message", "-p", "-t", "split:1.1", "#{pane_pid}")), signal.SIGWINCH)
+        term.pump(0.5)
+        assert term.images.keys() - shown, "SIGWINCH did not resend the inactive split's images"
+        tmux("switch-client", "-t", "viewer")
+        tmux("kill-session", "-t", "split")
+        term.pump(0.6)
+
         tmux("detach-client", "-s", "viewer")
         term.pump(0.3)
         assert term.wait_exit() == 0, "detach did not return"
@@ -203,4 +223,4 @@ with tempfile.TemporaryDirectory(prefix="fancy-cat-tmux-test-") as directory:
         tmux("kill-server", check=False)
         os.close(term.fd)
 
-print("PASS: real tmux graphics, input, hxp-style split and remote jump, reload, focus and reattach")
+print("PASS: real tmux graphics, input, hxp-style split and remote jump, reload, focus, hidden splits and reattach")

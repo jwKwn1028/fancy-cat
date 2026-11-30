@@ -583,6 +583,8 @@ pub const Context = struct {
                 self.finishScroll();
                 try self.vx.resize(self.allocator, self.tty.writer(), ws);
                 self.layoutView();
+                // tmux hooks send SIGWINCH when they show a hidden pane.
+                if (self.view.transport == .tmux) self.view.refreshTmuxImages();
             },
             .focus_in => {
                 if (self.view.transport == .tmux) {
