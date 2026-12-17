@@ -4,19 +4,7 @@ const Config = @import("../config/Config.zig");
 const PdfHandler = @import("./PdfHandler.zig");
 const types = @import("./types.zig");
 
-pub const FileFormat = enum {
-    pdf,
-    // epub,
-
-    pub fn fromPath(path: []const u8) !FileFormat {
-        if (std.mem.endsWith(u8, path, ".pdf")) {
-            return .pdf;
-        } // else if (std.mem.endsWith(u8, path, ".epub")) {
-        //     return .epub;
-        // }
-        return types.DocumentError.UnsupportedFileFormat;
-    }
-};
+pub const FileFormat = types.FileFormat;
 
 pdf_handler: PdfHandler,
 // 0-based; the view keeps the position afterwards.

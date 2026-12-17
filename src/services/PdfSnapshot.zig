@@ -1,5 +1,6 @@
 const Self = @This();
 const std = @import("std");
+const FileFormat = @import("../handlers/types.zig").FileFormat;
 
 pub const Stamp = struct {
     inode: std.fs.File.INode,
@@ -25,6 +26,7 @@ linked: std.atomic.Value(bool) = .init(true),
 
 /// A private copy for both MuPDF contexts, even if the source is truncated in place.
 pub fn capture(allocator: std.mem.Allocator, source: []const u8, stopping: ?*const std.atomic.Value(bool)) !*Self {
+    const format = try FileFormat.fromPath(source);
     const stamp = Stamp.read(source) orelse return error.InvalidPdfFile;
     if (stamp.size == 0) return error.EmptyPdf;
     const input = try std.fs.cwd().openFile(source, .{});
@@ -35,7 +37,7 @@ pub fn capture(allocator: std.mem.Allocator, source: []const u8, stopping: ?*con
     std.crypto.random.bytes(&random);
     const hex = std.fmt.bytesToHex(random, .lower);
     var name_buffer: [64]u8 = undefined;
-    const name = std.fmt.bufPrint(&name_buffer, "fancy-cat-{s}.pdf", .{hex}) catch unreachable;
+    const name = std.fmt.bufPrint(&name_buffer, "fancy-cat-{s}{s}", .{ hex, format.extension() }) catch unreachable;
     const tmpdir = std.posix.getenv("TMPDIR") orelse "";
     const parent = if (tmpdir.len != 0) tmpdir else "/tmp";
     const path = try std.fs.path.joinZ(allocator, &.{ parent, name });

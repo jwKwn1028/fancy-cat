@@ -10,6 +10,8 @@ const Entry = struct {
     depth: u16,
     // 0-based, or -1 for entries without a page in this document.
     page: i32,
+    // The target's y; NaN shows the page top.
+    y: f32,
     // Drawn text must outlive the frame.
     number: [12]u8 = undefined,
     number_len: u8 = 0,
@@ -59,8 +61,9 @@ fn walk(self: *Self, first: [*c]c.fz_outline, depth: u16) error{OutOfMemory}!voi
     const pdf = &self.context.document_handler.pdf_handler;
     var node = first;
     while (node != null) : (node = node.*.next) {
-        const page = c.fz_outline_page_z(pdf.ctx, pdf.doc, node);
-        var entry = Entry{ .node = node, .depth = depth, .page = page };
+        var y = std.math.nan(f32);
+        const page = c.fz_outline_page_z(pdf.ctx, pdf.doc, node, &y);
+        var entry = Entry{ .node = node, .depth = depth, .page = page, .y = y };
         if (page >= 0) {
             const text = std.fmt.bufPrint(&entry.number, " {d}", .{page + 1}) catch "";
             entry.number_len = @intCast(text.len);
@@ -118,7 +121,7 @@ fn jump(self: *Self) void {
     const entry = self.entries.items[self.selected];
     if (entry.page < 0) return;
     const page: u16 = @intCast(entry.page);
-    const y = entry.node.*.y;
+    const y = entry.y;
     const ctx = self.context;
     // Leaving drops the outline and this IndexMode; use only copies after.
     ctx.changeMode(.view);

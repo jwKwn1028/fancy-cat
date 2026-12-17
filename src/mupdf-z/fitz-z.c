@@ -72,12 +72,20 @@ fz_outline *fz_load_outline_z(fz_context *ctx, fz_document *doc) {
   return outline;
 }
 
-/* The 0-based page an outline entry points to, or -1. */
-int fz_outline_page_z(fz_context *ctx, fz_document *doc, fz_outline *outline) {
+/* An outline entry's 0-based page or -1, and its y in *yp; resolves URI-only (EPUB) entries. */
+int fz_outline_page_z(fz_context *ctx, fz_document *doc, fz_outline *outline, float *yp) {
   int page = -1;
   fz_var(page);
-  if (outline->page.page < 0) return -1;
-  fz_try(ctx) { page = fz_page_number_from_location(ctx, doc, outline->page); }
+  fz_try(ctx) {
+    fz_location location = outline->page;
+    float x = outline->x, y = outline->y;
+    if (location.page < 0 && outline->uri && !fz_is_external_link(ctx, outline->uri))
+      location = fz_resolve_link(ctx, doc, outline->uri, &x, &y);
+    if (location.page >= 0) {
+      page = fz_page_number_from_location(ctx, doc, location);
+      *yp = y;
+    }
+  }
   fz_catch(ctx) { page = -1; }
   return page;
 }

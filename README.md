@@ -12,10 +12,10 @@
 > [!NOTE]
 > This is a modified version of [fancy-cat](https://github.com/freref/fancy-cat)
 > by [freref](https://github.com/freref) and its contributors, based on
-> release 0.6.0 and last modified on 2026-11-24. It adds Zathura-like keys,
+> release 0.6.0 and last modified on 2026-12-17. It adds Zathura-like keys,
 > marks, link hints and maps, background reloads that keep the last good
-> version, a strip cache for continuous scrolling, and rendering inside tmux
-> under Ghostty. Like the original, it is licensed under the
+> version, a strip cache for continuous scrolling, rendering inside tmux
+> under Ghostty, and EPUB support. Like the original, it is licensed under the
 > [GNU AGPL-3.0](LICENSE). All credit for fancy-cat itself goes to the
 > original authors.
 
@@ -24,7 +24,7 @@
 ## Usage
 
 ```sh
-fancy-cat <path-to-pdf> <optional-page-number>
+fancy-cat <path-to-pdf-or-epub> <optional-page-number>
 ```
 
 ### Commands
@@ -88,7 +88,7 @@ mv zig-out/bin/fancy-cat /usr/local/bin/
 ### Run
 
 ```sh
-zig build run -- <path-to-pdf> <optional-page-number>
+zig build run -- <path-to-pdf-or-epub> <optional-page-number>
 ```
 
 ### Tests
