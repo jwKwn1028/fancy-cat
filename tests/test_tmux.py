@@ -171,6 +171,26 @@ with tempfile.TemporaryDirectory(prefix="fancy-cat-tmux-test-") as directory:
         term.pump(0.5)
         assert "P4/5" in pane() and PLACEHOLDER in pane(), "atomic reload lost the tmux split preview"
 
+        # Focus moving within a shown window resends nothing (hover focus crosses splits often).
+        def refocus(between=lambda: None):
+            tmux("select-pane", "-L", "-t", viewer_pane)
+            term.pump(0.3)
+            between()
+            start = len(term.raw)
+            tmux("select-pane", "-t", viewer_pane)
+            term.pump(0.4)
+            return term.raw[start:].count(UPLOAD)
+
+        assert refocus() == 0, "refocusing a shown viewer resent its images"
+        # Uploads made while unfocused are resent: tmux may have dropped them.
+        def reload_unfocused():
+            shutil.copyfile(FIXTURE, staged)
+            os.replace(staged, PDF)
+            term.pump(0.5)
+
+        assert refocus(reload_unfocused) > 0, "uploads made while unfocused were not resent"
+        assert refocus() == 0, "a second refocus resent images again"
+
         tmux("new-window", "-t", "viewer:1", "printf 'other window\\n'; sleep 10")
         term.pump(0.3)
         assert PLACEHOLDER not in tmux("capture-pane", "-p", "-t", "viewer:1.0")

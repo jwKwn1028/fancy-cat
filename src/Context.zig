@@ -26,6 +26,7 @@ pub const Event = union(enum) {
     winsize: vaxis.Winsize,
     reload_ready,
     focus_in,
+    focus_out,
     terminate,
 };
 
@@ -91,6 +92,10 @@ pub const Context = struct {
     message_buf: [256]u8 = undefined,
     message_len: usize = 0,
     tmux_cell: ?Tmux.CellSize = null,
+    tmux_client_pid: ?u32 = null,
+    /// view.uploads when focus was lost, null while focused; 0 covers starting unfocused.
+    unfocused_uploads: ?u64 = 0,
+    unfocused_hidden: bool = false,
     ui_dirty: bool = true,
     status_page: ?u16 = null,
     search_task: ?SearchTask = null,
@@ -152,6 +157,7 @@ pub const Context = struct {
             .status_path = status_path,
             .view = view,
             .tmux_cell = if (view.transport == .tmux) tmux.?.size else null,
+            .tmux_client_pid = if (view.transport == .tmux) tmux.?.pid else null,
             .config = config,
             .current_mode = undefined,
             .history = history,
@@ -588,11 +594,29 @@ pub const Context = struct {
             },
             .focus_in => {
                 if (self.view.transport == .tmux) {
-                    self.tmux_cell = Tmux.cellSize(self.allocator) orelse self.tmux_cell;
+                    const client = Tmux.client(self.allocator);
+                    if (client) |attached| self.tmux_cell = attached.size orelse self.tmux_cell;
                     self.layoutView();
-                    self.view.refreshTmuxImages();
-                    self.ui_dirty = true;
-                    self.vx.queueRefresh();
+                    // Resend only if Ghostty may lack the images: a new client, uploads that
+                    // tmux dropped while the pane was hidden, or evictions while it was.
+                    const pid = if (client) |attached| attached.pid else null;
+                    const stale = pid == null or self.tmux_client_pid == null or pid.? != self.tmux_client_pid.? or
+                        self.unfocused_hidden or
+                        (self.unfocused_uploads != null and self.unfocused_uploads.? != self.view.uploads);
+                    self.tmux_client_pid = pid;
+                    self.unfocused_uploads = null;
+                    self.unfocused_hidden = false;
+                    if (stale) {
+                        self.view.refreshTmuxImages();
+                        self.ui_dirty = true;
+                        self.vx.queueRefresh();
+                    }
+                }
+            },
+            .focus_out => {
+                if (self.view.transport == .tmux) {
+                    self.unfocused_uploads = self.view.uploads;
+                    self.unfocused_hidden = !Tmux.paneShown(self.allocator);
                 }
             },
             .reload_ready, .terminate => {},

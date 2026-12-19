@@ -122,6 +122,8 @@ shown: std.AutoHashMap(u32, Placement),
 failed: std.AutoHashMap(TileKey, void),
 doomed: std.ArrayList(u32) = .{},
 files: std.AutoHashMap(u32, LocalImage),
+/// tmux uploads sent; Context compares counts across a focus loss.
+uploads: u64 = 0,
 replay_timer: ?std.time.Timer = null,
 retired_images: std.ArrayList(u32) = .{},
 retire_timer: ?std.time.Timer = null,
@@ -1079,6 +1081,7 @@ fn disposeImage(self: *Self, w: *Writer, id: u32) !void {
 }
 
 fn sendLocalImage(self: *Self, batch: *Graphics.TmuxBatch, id: u32, image: RenderWorker.Image) !void {
+    self.uploads +%= 1;
     try image.transmitFile(batch, id, image.width / @as(usize, @intCast(self.cell_w)), image.height / @as(usize, @intCast(self.cell_h)));
 }
 

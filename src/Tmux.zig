@@ -5,6 +5,7 @@ pub const CellSize = struct { width: u16, height: u16 };
 pub const Client = struct {
     size: ?CellSize,
     inline_graphics: bool,
+    pid: ?u32,
 };
 
 /// TERM_PROGRAM names tmux in a pane, so ask tmux for the client's terminal.
@@ -16,8 +17,8 @@ pub fn client(allocator: std.mem.Allocator) ?Client {
     const result = std.process.Child.run(.{
         .allocator = allocator,
         .argv = &.{
-            "tmux",                                                                                                  "display-message", "-p", "-t", pane,
-            "#{client_termtype}|#{client_termname}|#{client_cell_width}|#{client_cell_height}|#{allow-passthrough}",
+            "tmux",                                                                                                                "display-message", "-p", "-t", pane,
+            "#{client_termtype}|#{client_termname}|#{client_cell_width}|#{client_cell_height}|#{allow-passthrough}|#{client_pid}",
         },
         .max_output_bytes = 256,
     }) catch return null;
@@ -30,18 +31,37 @@ pub fn client(allocator: std.mem.Allocator) ?Client {
     const width = std.fmt.parseInt(u16, fields.next() orelse return null, 10) catch 0;
     const height = std.fmt.parseInt(u16, fields.next() orelse return null, 10) catch 0;
     const passthrough = fields.next() orelse return null;
+    const pid = std.fmt.parseInt(u32, fields.next() orelse "", 10) catch null;
     const name = term_type[0 .. std.mem.indexOfScalar(u8, term_type, ' ') orelse term_type.len];
     const ghostty = std.ascii.eqlIgnoreCase(name, "ghostty") or
         (name.len == 0 and std.mem.eql(u8, term_name, "xterm-ghostty"));
     return .{
         .size = if (width != 0 and height != 0) .{ .width = width, .height = height } else null,
         .inline_graphics = ghostty and (std.mem.eql(u8, passthrough, "on") or std.mem.eql(u8, passthrough, "all")),
+        .pid = pid,
     };
 }
 
 pub fn cellSize(allocator: std.mem.Allocator) ?CellSize {
     const attached = client(allocator) orelse return null;
     return attached.size;
+}
+
+/// Whether the pane is on screen: its window is current, its session attached, and no other pane is zoomed.
+pub fn paneShown(allocator: std.mem.Allocator) bool {
+    const pane = std.posix.getenv("TMUX_PANE") orelse return false;
+    const result = std.process.Child.run(.{
+        .allocator = allocator,
+        .argv = &.{
+            "tmux",                                                                                     "display-message", "-p", "-t", pane,
+            "#{&&:#{window_active},#{&&:#{session_attached},#{?window_zoomed_flag,#{pane_active},1}}}",
+        },
+        .max_output_bytes = 16,
+    }) catch return false;
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    if (result.term != .Exited or result.term.Exited != 0) return false;
+    return std.mem.eql(u8, std.mem.trim(u8, result.stdout, " \r\n\t"), "1");
 }
 
 pub const cell_limit = 256;
