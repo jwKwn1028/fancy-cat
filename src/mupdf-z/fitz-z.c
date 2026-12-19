@@ -90,6 +90,12 @@ int fz_outline_page_z(fz_context *ctx, fz_document *doc, fz_outline *outline, fl
   return page;
 }
 
+const char *fz_outline_title_z(fz_outline *outline) { return outline->title; }
+fz_outline *fz_outline_next_z(fz_outline *outline) { return outline->next; }
+fz_outline *fz_outline_down_z(fz_outline *outline) { return outline->down; }
+int fz_outline_is_open_z(fz_outline *outline) { return outline->is_open; }
+void fz_outline_set_open_z(fz_outline *outline, int open) { outline->is_open = open != 0; }
+
 fz_link *fz_load_links_z(fz_context *ctx, fz_page *page) {
   fz_link *links = NULL;
   fz_var(links);

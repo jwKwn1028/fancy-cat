@@ -9,6 +9,12 @@ int fz_page_image_rects_z(fz_context *ctx, fz_page *page, fz_rect *rects, int ma
 int fz_search_text_z(fz_context *ctx, void *text, const char *needle, fz_quad *hits, int max);
 fz_outline *fz_load_outline_z(fz_context *ctx, fz_document *doc);
 int fz_outline_page_z(fz_context *ctx, fz_document *doc, fz_outline *outline, float *yp);
+/* Newer MuPDF's fz_outline has bitfields, which Zig sees as opaque. */
+const char *fz_outline_title_z(fz_outline *outline);
+fz_outline *fz_outline_next_z(fz_outline *outline);
+fz_outline *fz_outline_down_z(fz_outline *outline);
+int fz_outline_is_open_z(fz_outline *outline);
+void fz_outline_set_open_z(fz_outline *outline, int open);
 fz_link *fz_load_links_z(fz_context *ctx, fz_page *page);
 /* Keep the structured text types on the C side of the Zig bindings. */
 void *fz_load_text_z(fz_context *ctx, fz_page *page, int search);

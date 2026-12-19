@@ -10,14 +10,29 @@ fn addMupdfStatic(exe: *std.Build.Step.Compile, b: *std.Build, prefix: []const u
     exe.linkLibC();
 }
 
-fn addMupdfDynamic(exe: *std.Build.Step.Compile, target: std.Target) void {
+// Static MuPDF (Ubuntu 24.04) needs its dependencies linked by hand;
+// shared libmupdf.so (Ubuntu 26.04) names its own.
+fn hasStaticMupdfThird(b: *std.Build, target: std.Target) bool {
+    const dirs = [_][]const u8{
+        "/usr/lib",
+        b.fmt("/usr/lib/{s}-linux-gnu", .{@tagName(target.cpu.arch)}),
+        "/usr/local/lib",
+    };
+    for (dirs) |dir| {
+        std.fs.accessAbsolute(b.pathJoin(&.{ dir, "libmupdf-third.a" }), .{}) catch continue;
+        return true;
+    }
+    return false;
+}
+
+fn addMupdfDynamic(exe: *std.Build.Step.Compile, b: *std.Build, target: std.Target) void {
     if (target.os.tag == .macos and target.cpu.arch == .aarch64) {
         exe.addIncludePath(.{ .cwd_relative = "/opt/homebrew/include" });
         exe.addLibraryPath(.{ .cwd_relative = "/opt/homebrew/lib" });
     } else if (target.os.tag == .macos and target.cpu.arch == .x86_64) {
         exe.addIncludePath(.{ .cwd_relative = "/usr/local/include" });
         exe.addLibraryPath(.{ .cwd_relative = "/usr/local/lib" });
-    } else if (target.os.tag == .linux) {
+    } else if (target.os.tag == .linux and hasStaticMupdfThird(b, target)) {
         const linux_libs = [_][]const u8{
             "mupdf-third", "harfbuzz",
             "freetype",    "jbig2dec",
@@ -104,7 +119,7 @@ pub fn build(b: *std.Build) void {
         b.installArtifact(exe);
         b.getInstallStep().dependOn(&mupdf_build_step.step);
     } else {
-        addMupdfDynamic(exe, target.result);
+        addMupdfDynamic(exe, b, target.result);
         b.installArtifact(exe);
     }
 

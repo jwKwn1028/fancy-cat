@@ -5,8 +5,10 @@ const Context = @import("../Context.zig").Context;
 const Config = @import("../config/Config.zig");
 const c = @import("../handlers/PdfHandler.zig").c;
 
+// Newer MuPDF's fz_outline has bitfields, so Zig sees it as opaque; read
+// its fields through fitz-z.c.
 const Entry = struct {
-    node: [*c]c.fz_outline,
+    node: ?*c.fz_outline,
     depth: u16,
     // 0-based, or -1 for entries without a page in this document.
     page: i32,
@@ -18,7 +20,7 @@ const Entry = struct {
 };
 
 context: *Context,
-outline: [*c]c.fz_outline,
+outline: ?*c.fz_outline,
 entries: std.ArrayList(Entry) = .{},
 selected: usize = 0,
 top: usize = 0,
@@ -57,10 +59,10 @@ fn rebuild(self: *Self) error{OutOfMemory}!void {
     if (self.selected >= self.entries.items.len) self.selected = self.entries.items.len -| 1;
 }
 
-fn walk(self: *Self, first: [*c]c.fz_outline, depth: u16) error{OutOfMemory}!void {
+fn walk(self: *Self, first: ?*c.fz_outline, depth: u16) error{OutOfMemory}!void {
     const pdf = &self.context.document_handler.pdf_handler;
     var node = first;
-    while (node != null) : (node = node.*.next) {
+    while (node != null) : (node = c.fz_outline_next_z(node)) {
         var y = std.math.nan(f32);
         const page = c.fz_outline_page_z(pdf.ctx, pdf.doc, node, &y);
         var entry = Entry{ .node = node, .depth = depth, .page = page, .y = y };
@@ -69,7 +71,8 @@ fn walk(self: *Self, first: [*c]c.fz_outline, depth: u16) error{OutOfMemory}!voi
             entry.number_len = @intCast(text.len);
         }
         try self.entries.append(self.context.allocator, entry);
-        if (node.*.is_open != 0 and node.*.down != null) try self.walk(node.*.down, depth + 1);
+        const down = c.fz_outline_down_z(node);
+        if (c.fz_outline_is_open_z(node) != 0 and down != null) try self.walk(down, depth + 1);
     }
 }
 
@@ -99,14 +102,15 @@ pub fn handleKeyStroke(self: *Self, key: vaxis.Key, _: Config.KeyMap) !void {
 
 fn setOpen(self: *Self, open: bool) !void {
     const node = self.entries.items[self.selected].node;
-    if (node.*.down == null) return;
-    node.*.is_open = @intFromBool(open);
+    if (c.fz_outline_down_z(node) == null) return;
+    c.fz_outline_set_open_z(node, @intFromBool(open));
     try self.rebuild();
 }
 
 fn close(self: *Self) !void {
     const entry = self.entries.items[self.selected];
-    if (entry.node.*.down != null and entry.node.*.is_open != 0) return self.setOpen(false);
+    if (c.fz_outline_down_z(entry.node) != null and c.fz_outline_is_open_z(entry.node) != 0)
+        return self.setOpen(false);
     var i = self.selected;
     while (i > 0) {
         i -= 1;
@@ -142,8 +146,9 @@ pub fn draw(self: *Self, win: vaxis.Window) void {
         const line = win.child(.{ .y_off = @intCast(row), .height = 1 });
         line.fill(.{ .style = style });
 
-        const marker = if (node.*.down == null) "  " else if (node.*.is_open != 0) "▾ " else "▸ ";
-        const title: []const u8 = if (node.*.title != null) std.mem.span(node.*.title) else "";
+        const marker = if (c.fz_outline_down_z(node) == null) "  " else if (c.fz_outline_is_open_z(node) != 0) "▾ " else "▸ ";
+        const c_title = c.fz_outline_title_z(node);
+        const title: []const u8 = if (c_title != null) std.mem.span(c_title) else "";
         const indent: u16 = @intCast(@min(@as(usize, entry.depth) * 2, win.width));
         _ = line.print(&.{
             .{ .text = marker, .style = style },
