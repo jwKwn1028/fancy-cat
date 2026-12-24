@@ -11,90 +11,45 @@
 
 > [!NOTE]
 > This is a modified version of [fancy-cat](https://github.com/freref/fancy-cat)
-> by [freref](https://github.com/freref) and its contributors, based on
-> release 0.6.0 and last modified on 2026-12-17. It adds Zathura-like keys,
-> marks, link hints and maps, background reloads that keep the last good
-> version, a strip cache for continuous scrolling, rendering inside tmux
-> under Ghostty, and EPUB support. Like the original, it is licensed under the
-> [GNU AGPL-3.0](LICENSE). All credit for fancy-cat itself goes to the
-> original authors.
+> by [freref](https://github.com/freref) and its contributors, based on release
+> 0.6.0 and last modified on 2026-12-24. It adds Zathura-like keys, continuous
+> scrolling, background reloads, tmux support under Ghostty, and EPUB. All
+> credit for fancy-cat itself goes to the original authors.
 
-![demo](https://github.com/user-attachments/assets/b1edc9d2-3b1f-437d-9b48-c196d22fcbbd)
-
-## Usage
+![fancy-cat showing a PDF in a terminal: zooming, scrolling, the table of contents, search, marks, link hints, two-page spreads and recoloring](docs/demo.gif)
 
 ```sh
 fancy-cat <path-to-pdf-or-epub> <optional-page-number>
 ```
 
-### Commands
+**Documentation:** [Keys and commands](docs/commands.md) · [Configuration](docs/config.md)
 
-fancy-cat uses a modal interface similar to Neovim. There are two modes: view mode and command mode. To enter command mode you type `:` by default (this can be changed in the config file).
+## Live preview
 
-Documentation on the available commands can be found [here](./docs/commands.md).
+[hxp](https://github.com/jwKwn1028/hxp) edits Markdown, LaTeX or Typst with
+fancy-cat beside the editor. [Other editors](docs/commands.md#editor-preview-integration)
+can connect the same way.
 
-### Configuration
+![An hxp session in tmux: Helix on the left, fancy-cat on the right, jumping between source and PDF and reloading on save](docs/hxp.gif)
 
-fancy-cat can be configured through a JSON configuration file located in one of several locations (primary `$XDG_CONFIG_HOME/fancy-cat/config.json`, fallback `$HOME/.config/fancy-cat/config.json`, legacy `$HOME/.fancy-cat`). An empty configuration file is automatically created in the primary or fallback location on the first run.
+## Build
 
-An example `config.json` and documentation can be found [here](./docs/config.md).
+This version must be built from source. It needs Zig `0.15.2` and a terminal
+with the Kitty image protocol, such as Kitty, Ghostty or WezTerm.
 
-## Installation
-
-The original `fancy-cat` is available in the following repositories; this
-modified version must be built from source:
-
-[![Packaging status](https://repology.org/badge/vertical-allrepos/fancy-cat.svg?columns=3&header=fancy-cat)](https://repology.org/project/fancy-cat/versions)
-
-## Build Instructions
-
-### Requirements
-
-- Zig version `0.15.2`
-- Terminal emulator with the Kitty image protocol (e.g. Kitty, Ghostty, WezTerm, etc.)
-
-### Build
-
-1. Fetch submodules:
-
-```
+```sh
 git submodule update --init --recursive
-```
-
-2. Build the project:
-
-```sh
 zig build --release=small
+mv zig-out/bin/fancy-cat ~/.local/bin/  # macOS: /usr/local/bin/
 ```
 
-> [!NOTE]
-> There is a [known issue](https://github.com/freref/fancy-cat/issues/18) with some processors; if the build fails on step 7/10 with the error `LLVM ERROR: Do not know how to expand the result of this operator!` then try the command below instead:
->
-> ```sh
-> zig build -Dcpu="skylake" --release=small
-> ```
+If the build fails with `LLVM ERROR: Do not know how to expand the result of
+this operator!`, add `-Dcpu="skylake"`
+([known issue](https://github.com/freref/fancy-cat/issues/18)).
 
-3. Install:
+## Tests
 
-```sh
-# Add to your PATH
-# Linux
-mv zig-out/bin/fancy-cat ~/.local/bin/
-
-# macOS
-mv zig-out/bin/fancy-cat /usr/local/bin/
-```
-
-### Run
-
-```sh
-zig build run -- <path-to-pdf-or-epub> <optional-page-number>
-```
-
-### Tests
-
-The tests need [Typst](https://typst.app) to build their PDF. The preview test
-also needs `pdflatex` and `synctex`, and the tmux test needs tmux:
+These need [Typst](https://typst.app), `pdflatex`, `synctex` and tmux:
 
 ```sh
 typst compile tests/fixtures/test.typ
@@ -103,21 +58,6 @@ for suite in tests/test_*.py; do
 done
 ```
 
-## Features
-
-- ✅ Filewatch (hot-reload)
-- ✅ Runtime config
-- ✅ Custom keymappings
-- ✅ Modal interface
-- ✅ Commands
-- ✅ Colorize mode (dark-mode)
-- ✅ Status bar
-- ✅ Page navigation (zoom, prev, next, etc.)
-
 ## License
 
-[AGPL-3.0-or-later](https://spdx.org/licenses/AGPL-3.0-or-later.html)
-
-## Contributing
-
-Contributions are welcome.
+[AGPL-3.0-or-later](LICENSE), like the original. Contributions are welcome.

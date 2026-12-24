@@ -1,12 +1,38 @@
-# Commands
+# Keys and commands
 
-These are the commands that can be executed:
+## Keys
+
+| Keys | Action |
+| :--- | :--- |
+| `h` `j` `k` `l` | Scroll; pages run on continuously |
+| `J` / `K`, `gg` / `G` | Next / previous page, start / end |
+| `3J`, `12G` | Counts: three pages on, go to page 12 |
+| `Ctrl+d` / `Ctrl+u`, `Ctrl+f` / `Ctrl+b` | Half a view, a full view down / up |
+| `+` / `-`, `s`, `a` | Zoom in / out, fit width, fit page |
+| `d`, `r` | Two-page spreads, rotate |
+| `Tab` | Table of contents: `j` `k` move, `l` `h` expand and collapse, `Enter` jumps |
+| `/` `?`, `n` / `N` | Search forward, backward, next / previous match |
+| `f`, `F`, `c` | Follow, show or copy a link by its number |
+| `m` *x*, `'` *x* | Set mark *x*, return to it |
+| `Ctrl+o` / `Ctrl+i` | Jump back / forward |
+| `Ctrl+r` | Recolor |
+| `Ctrl+l` | Open the source at the pointer (needs `--inverse-search`) |
+| `R`, `:`, `q` | Reload, command line, quit |
+
+Apart from the keys inside the table of contents, all of these can be changed in
+the [`KeyMap`](config.md#key-map) section of the configuration, which also takes
+Zathura's notation. The [`Maps`](config.md#maps) section binds keys to commands.
+
+## Commands
+
+Type `:` to enter a command, and Escape to leave:
 
 - `:q` — quit
 - `:<number>%` — set zoom level
 - `:<number>` — go to page number
 - `:x+<number>` / `:x-<number>` — scroll right (`+`) or left (`-`) by the given amount (e.g. `:x+10.5`)
-- `:y+<number>` / `:y-<number>` — scroll up (`+`) or down (`-`) by the given amount (e.g. `:y-3.1`)
+- `:y+<number>` / `:y-<number>` — scroll down (`+`) or up (`-`) by the given amount (e.g. `:y-3.1`)
+- `:exec <command>` — run a shell command with `$FILE` and `$PAGE` set
 
 ## Editor preview integration
 

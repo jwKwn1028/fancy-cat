@@ -181,7 +181,10 @@ allocator: std.mem.Allocator,
 path: []const u8,
 config: Config,
 mutex: std.Thread.Mutex = .{},
+// One condition per waiting thread: a timed wait that expires can consume a
+// signal meant for the other thread, which would then sleep with work queued.
 wake: std.Thread.Condition = .{},
+finished: std.Thread.Condition = .{},
 settings: ?Settings = null,
 pending: [capacity]Pending = undefined,
 count: usize = 0,
@@ -251,7 +254,7 @@ pub fn waitForWork(self: *Self) bool {
     defer self.mutex.unlock();
     if (self.completed != null) return true;
     if (self.active == null and self.count == 0) return false;
-    self.wake.timedWait(&self.mutex, std.time.ns_per_ms) catch {};
+    self.finished.timedWait(&self.mutex, std.time.ns_per_ms) catch {};
     return true;
 }
 
@@ -294,7 +297,7 @@ fn run(self: *Self) void {
         self.mutex.lock();
         self.active = null;
         self.completed = .{ .job = job, .image = image };
-        self.wake.signal();
+        self.finished.signal();
         self.mutex.unlock();
     }
 }

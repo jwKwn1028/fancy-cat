@@ -24,35 +24,12 @@ If no configuration file is found in any of these locations, fancy-cat creates a
 
 ## Defaults
 
-Because fancy-cat provides sensible defaults, you only need to specify the options you wish to override. Below is an example configuration file that replicates the default settings. You can use this example as a starting point for your customizations:
+Only the options you want to change need to be in the file. An option with an
+invalid value keeps its default, and a file that is not valid JSON is ignored.
+These are the defaults; the default keys are listed under [Key Map](#key-map):
 
 ```json
 {
-  "KeyMap": {
-    "next": { "key": "n" },
-    "prev": { "key": "p" },
-    "scroll_up": { "key": "k" },
-    "scroll_up_mult": { "key": "k", "modifiers": [ "shift" ] },
-    "scroll_down": { "key": "j" },
-    "scroll_down_mult": { "key": "j", "modifiers": [ "shift" ] },
-    "scroll_left": { "key": "h" },
-    "scroll_left_mult": { "key": "h", "modifiers": [ "shift" ] },
-    "scroll_right": { "key": "l" },
-    "scroll_right_mult": { "key": "l", "modifiers": [ "shift" ] },
-    "zoom_in": { "key": "i" },
-    "zoom_in_mult": { "key": "i", "modifiers": [ "shift" ] },
-    "zoom_out": { "key": "o" },
-    "zoom_out_mult": { "key": "o", "modifiers": [ "shift" ] },
-    "width_mode": { "key": "w" },
-    "colorize": { "key": "z" },
-    "quit": { "key": "c", "modifiers": [ "ctrl" ] },
-    "full_screen": { "key": "f"},
-    "enter_command_mode": { "key": ":" },
-    "exit_command_mode": { "key": "escape" },
-    "execute_command": { "key": "enter" },
-    "history_back": { "key": "up" },
-    "history_forward": { "key": "down" }
-  },
   "FileMonitor": {
     "enabled": true,
     "latency": 0.1,
@@ -62,16 +39,26 @@ Because fancy-cat provides sensible defaults, you only need to specify the optio
     "colorize": false,
     "white": "#000000",
     "black": "#ffffff",
+    "recolor_keephue": false,
+    "recolor_reverse_video": false,
     "size": 1.0,
     "zoom_step": 1.25,
     "zoom_mult": 2.0,
     "zoom_min": 1.0,
     "scroll_step": 100.0,
     "scroll_mult": 10.0,
-    "retry_delay": 0.2,
-    "timeout": 5.0,
+    "wheel_step": 24,
+    "smooth_scroll": false,
+    "page_gap": 8,
+    "first_page_column": 2,
+    "trim_margins": false,
+    "trim_padding": 10,
+    "incremental_search": false,
+    "remember_page": true,
     "detect_dpi": true,
     "dpi": 96.0,
+    "retry_delay": 0.2,
+    "timeout": 5.0,
     "history": 1000,
     "progress_bar": false
   },
@@ -88,7 +75,7 @@ Because fancy-cat provides sensible defaults, you only need to specify the optio
   },
   "Cache": {
     "enabled": true,
-    "lru_size": 10
+    "memory_mb": 192
   }
 }
 ```
@@ -103,6 +90,7 @@ The rest of this reference provides detailed explanations for each configuration
   - [Keybindings](#keybindings)
     - [Keys](#keys)
     - [Modifiers](#modifiers)
+- [Maps](#maps)
 - [File Monitor](#file-monitor)
 - [General](#general)
   - [Color](#color)
@@ -175,37 +163,90 @@ the preview pane, as with slides in a narrow tmux split.
 
 ## Key Map
 
-The `KeyMap` section defines keybindings for various actions.
+The `KeyMap` section binds keys to actions. The keys inside the table of contents
+and for typing a link number are fixed.
 
-| Action | Description |
-| :--- | :--- |
-| `next` | Go to the next page |
-| `prev` | Go to the previous page |
-| `scroll_up` | Move the viewport up |
-| `scroll_up_mult` | Multiplied `scroll_up` |
-| `scroll_down` | Move the viewport down |
-| `scroll_down_mult` | Multiplied `scroll_down` |
-| `scroll_left` | Move the viewport left |
-| `scroll_left_mult` | Multiplied `scroll_left` |
-| `scroll_right` | Move the viewport right |
-| `scroll_right_mult` | Multiplied `scroll_right` |
-| `zoom_in` | Increase the zoom level |
-| `zoom_in_mult` | Multiplied `zoom_in` |
-| `zoom_out` | Decrease the zoom level |
-| `zoom_out_mult` | Multiplied `zoom_out` |
-| `width_mode` | Toggle between full-height or full-width mode |
-| `colorize` | Toggle color replacement |
-| `quit` | Exit the program |
-| `full_screen` | Toggle full screen (i.e. hide status bar) |
-| `enter_command_mode` | Enter command mode |
-| `exit_command_mode` | Exit command mode |
-| `execute_command` | Execute the entered command |
-| `history_back` | Go back one command in history |
-| `history_forward` | Go forward one command in history |
+| Action | Default | Description |
+| :--- | :--- | :--- |
+| `next` | `J`, `<PageDown>` | Next page |
+| `prev` | `K`, `<PageUp>` | Previous page |
+| `first_page` | `gg`, `<Home>` | First page, or page *N* with a count |
+| `last_page` | `G`, `<End>` | End of the document, or page *N* with a count |
+| `scroll_up` | `k` | Scroll up by `scroll_step` |
+| `scroll_up_mult` | none | Scroll up by `scroll_step` × `scroll_mult` |
+| `scroll_down` | `j` | Scroll down by `scroll_step` |
+| `scroll_down_mult` | none | Scroll down by `scroll_step` × `scroll_mult` |
+| `scroll_left` | `h` | Scroll left by `scroll_step` |
+| `scroll_left_mult` | none | Scroll left by `scroll_step` × `scroll_mult` |
+| `scroll_right` | `l` | Scroll right by `scroll_step` |
+| `scroll_right_mult` | none | Scroll right by `scroll_step` × `scroll_mult` |
+| `half_up` | `<C-u>` | Scroll up half a view |
+| `half_down` | `<C-d>` | Scroll down half a view |
+| `half_left` | `<C-t>` | Scroll left half a view |
+| `half_right` | `<C-y>` | Scroll right half a view |
+| `full_up` | `<C-b>`, `<S-Space>` | Scroll up a full view |
+| `full_down` | `<C-f>`, `<Space>` | Scroll down a full view |
+| `full_left` | `t` | Scroll left a full view |
+| `full_right` | `y` | Scroll right a full view |
+| `page_top` | `H` | Top of the current page |
+| `page_bottom` | `L` | Bottom of the current page |
+| `snap_to_page` | `P` | Top left of the current page |
+| `jump_back` | `<C-o>` | Position before the last jump |
+| `jump_forward` | `<C-i>` | Undo `jump_back` |
+| `mark_set` | `m` | Set the mark named by the next letter |
+| `mark_jump` | `'` | Go to the mark named by the next letter |
+| `zoom_in` | `+` | Zoom in by `zoom_step` |
+| `zoom_in_mult` | `<A-+>` | Zoom in by `zoom_step` × `zoom_mult` |
+| `zoom_out` | `-` | Zoom out by `zoom_step` |
+| `zoom_out_mult` | `<A-->` | Zoom out by `zoom_step` × `zoom_mult` |
+| `width_mode` | `s` | Fit the page width |
+| `best_fit` | `a` | Fit the whole page |
+| `dual_page` | `d` | Toggle two-page spreads |
+| `cycle_first_column` | `D` | Switch `first_page_column` between 1 and 2 |
+| `rotate` | `r` | Rotate clockwise |
+| `search_forward` | `/` | Search forward |
+| `search_backward` | `?` | Search backward |
+| `search_next` | `n` | Next match |
+| `search_prev` | `N` | Previous match |
+| `index` | `<Tab>` | Table of contents |
+| `follow_link` | `f` | Follow a link by its number |
+| `display_link` | `F` | Show a link's target |
+| `copy_link` | `c` | Copy a link's target |
+| `reload` | `R` | Reload the document |
+| `inverse_search` | `<C-l>` | Open the source at the pointer |
+| `copy_path` | `Y` | Copy the file path |
+| `trim_margins` | none | Toggle `trim_margins` |
+| `colorize` | `<C-r>` | Toggle recoloring |
+| `quit` | `q` | Quit (`Ctrl+c` always quits) |
+| `full_screen` | `<C-n>` | Toggle the status bar |
+| `enter_command_mode` | `:` | Open the command line |
+| `exit_command_mode` | `<Esc>` | Close the command line or search prompt |
+| `execute_command` | `<Enter>` | Run the command or search |
+| `history_back` | `<Up>` | Previous command in history |
+| `history_forward` | `<Down>` | Next command in history |
 
 ### Keybindings
 
-Each keybinding is an object named after the action it performs. This object includes:
+A binding is a string in Zathura's notation, a key object, or a list of up to
+four of either. An empty list unbinds the action:
+
+```json
+{
+  "KeyMap": {
+    "first_page": "gg",
+    "half_down": ["<C-d>", "<S-Down>"],
+    "reload": { "key": "r", "modifiers": ["alt"] },
+    "copy_path": []
+  }
+}
+```
+
+In the string form, plain characters stand for themselves, and capitals mean
+Shift. Up to four keys can follow each other, as in `gg`. Named keys and
+modifiers go in angle brackets: `<Tab>`, `<C-d>`, `<A-+>`, `<S-Space>`. The
+prefixes are `C-` (Ctrl), `A-` or `M-` (Alt), `S-` (Shift) and `D-` (Super).
+
+A key object holds one key:
 
 | Property | Type | Description |
 | :--- | :--- | :--- |
@@ -255,6 +296,23 @@ The `modifiers` property can be set to an array that includes any combination of
 
 ---
 
+## Maps
+
+The `Maps` section binds keys, in the string form above, to
+[commands](commands.md#commands) written without the leading `:`. Maps work in
+view mode and take precedence over `KeyMap`:
+
+```json
+{
+  "Maps": {
+    "gz": "exec zathura \"$FILE\"",
+    "<C-p>": "100%"
+  }
+}
+```
+
+---
+
 ## File Monitor
 
 The `FileMonitor` section controls the automatic reloading feature, useful for live previews.
@@ -262,7 +320,7 @@ The `FileMonitor` section controls the automatic reloading feature, useful for l
 | Property | Type | Description |
 | :--- | :--- | :--- |
 | `enabled` | Boolean | Enables file change detection and automatic reloading |
-| `latency` | Float (seconds) | The time interval between checking for changes |
+| `latency` | Float (seconds) | The time interval between checking for changes (at least `0.01`) |
 | `reload_indicator_duration` | Float (seconds) | How long the reload indicator remains visible (`0.0` disables it) |
 
 ---
@@ -273,22 +331,31 @@ The `General` section includes various display and timing settings.
 
 | Property | Type | Description |
 | :--- | :--- | :--- |
-| `colorize` | Boolean | Enables color replacement on startup |
+| `colorize` | Boolean | Recolor pages on startup |
 | `white` | [Color](#color) | Replacement color for white |
 | `black` | [Color](#color) | Replacement color for black |
-| `size` | Float | Initial zoom level multiplier (`1.0` fits the full height) |
+| `recolor_keephue` | Boolean | Keep each color's hue when recoloring |
+| `recolor_reverse_video` | Boolean | Leave pictures unchanged when recoloring (needs `recolor_keephue`) |
+| `size` | Float | Multiplier on the fitted zoom (`1.0` fits exactly) |
 | `zoom_step` | Float | Zoom multiplier per keystroke |
-| `zoom_mult` | Float | Extra zoom multiplier for multiplied zoom actions |
-| `zoom_min` | Float | Minimum zoom level allowed |
-| `scroll_step` | Float (pixels) | Distance the viewport moves per scroll keystroke |
-| `smooth_scroll` | Boolean | Animate vertical scroll keys and wheel input over three frames (default is false) |
-| `scroll_mult` | Float | Scroll multiplier for multiplied scroll actions |
-| `detect_dpi` | Boolean | Enables pixel-density detection so that 100% zoom = actual size |
-| `dpi` | Float | Pixel density to use if `detect_dpi` is false, or fallback if detection fails |
-| `retry_delay` | Float (seconds) | Delay before retrying to load a document or render a page |
-| `timeout` | Float (seconds) | Maximum time to keep retrying before giving up on loading a document or rendering a page |
-| `history` | Integer | Maximum number of entries in command history |
-| `progress_bar` | Boolean | Use graphical progress bar for reload indicator (requires a terminal with OSC 9;4 support) |
+| `zoom_mult` | Float | Extra multiplier for `zoom_in_mult` and `zoom_out_mult` |
+| `zoom_min` | Float | Lowest zoom, in pixels per PDF point |
+| `scroll_step` | Float (pixels) | Distance per scroll keystroke |
+| `scroll_mult` | Float | Extra multiplier for the `scroll_*_mult` actions |
+| `wheel_step` | Float (pixels) | Distance per mouse wheel event; terminals send several per notch |
+| `smooth_scroll` | Boolean | Animate vertical scroll keys and wheel input over three frames |
+| `page_gap` | Float (pixels) | Gap between pages, rounded to whole rows in tmux |
+| `first_page_column` | Integer | Column that holds page 1 in two-page spreads: `1` or `2` |
+| `trim_margins` | Boolean | Crop pages to their printed area |
+| `trim_padding` | Float (PDF points) | Margin kept around the printed area when trimming |
+| `incremental_search` | Boolean | Search while typing; Escape returns to the starting position |
+| `remember_page` | Boolean | Reopen a document at its last page, unless a page is given. The last 1000 documents are kept in `positions`, beside the [history](#history) file in the state directory |
+| `detect_dpi` | Boolean | Detect the pixel density, so that `:100%` is actual size |
+| `dpi` | Float | Pixel density to use if `detect_dpi` is false or detection fails |
+| `retry_delay` | Float (seconds) | Delay before retrying a failed reload |
+| `timeout` | Float (seconds) | How long to keep retrying a reload; the last good version stays on screen |
+| `history` | Integer | Maximum number of entries in command history (`0` disables it) |
+| `progress_bar` | Boolean | Use a graphical progress bar as the reload indicator (requires a terminal with OSC 9;4 support) |
 
 >[!TIP]
 >The color replacement feature works by replacing white and black with custom colors, which also affects the full color range depending on contrast. By default, `white` is set to black (`#000000`) and `black` is set to white (`#ffffff`). For a seamless look, try setting `white` to match your terminal’s background color and `black` to match the foreground (text) color.
@@ -440,9 +507,10 @@ Reload-aware items switch their content based on the file monitor state and the 
 
 ## Cache
 
-The `Cache` section controls the page rendering cache, which speeds up navigation between recently viewed pages.
+The `Cache` section controls how many rendered parts of pages stay in the terminal
+for reuse.
 
 | Property | Type | Description |
 | :--- | :--- | :--- |
-| `enabled` | Boolean | Enables caching |
-| `lru_size` | Integer | Maximum number of pages to store in the cache |
+| `enabled` | Boolean | Keep rendered parts that are off screen |
+| `memory_mb` | Integer | Memory limit in megabytes; Ghostty holds up to 320 MB of images |
