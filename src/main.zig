@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Context = @import("Context.zig").Context;
 const Tmux = @import("Tmux.zig");
 
@@ -79,14 +80,15 @@ pub fn main() !void {
         return;
     }
 
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer {
+    const use_gpa = builtin.mode == .Debug;
+    var gpa = if (use_gpa) std.heap.GeneralPurposeAllocator(.{}){} else {};
+    defer if (use_gpa) {
         const deinit_status = gpa.deinit();
         if (deinit_status == .leak) {
             std.log.err("memory leak", .{});
         }
-    }
-    const allocator = gpa.allocator();
+    };
+    const allocator = if (use_gpa) gpa.allocator() else std.heap.c_allocator;
 
     const initial_page = if (positional.len == 2) try std.fmt.parseInt(u16, positional[1], 10) else null;
     var app = try Context.init(allocator, positional[0], initial_page);

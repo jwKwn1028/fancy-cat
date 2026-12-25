@@ -37,6 +37,9 @@ selection_page: ?u16 = null,
 selection_quads: std.ArrayList(c.fz_quad) = .empty,
 config: *Config,
 
+/// Store budget for the main/reload contexts, which only read bounds, text, links and outlines.
+pub const main_store_size = 32 * 1024 * 1024;
+
 pub fn init(
     allocator: std.mem.Allocator,
     path: []const u8,
@@ -44,7 +47,7 @@ pub fn init(
 ) !Self {
     const snapshot = try Snapshot.capture(allocator, path, null);
     defer snapshot.release();
-    return initWithStore(allocator, path, config, c.FZ_STORE_UNLIMITED, snapshot);
+    return initWithStore(allocator, path, config, main_store_size, snapshot);
 }
 
 pub fn initWithStore(allocator: std.mem.Allocator, path: []const u8, config: *Config, store: usize, snapshot: *Snapshot) !Self {
@@ -375,68 +378,178 @@ fn pictureRects(self: *Self, page: [*c]c.fz_page, number: u16) []const c.fz_rect
 }
 
 // RGB weights for lightness, as in zathura.
-const weights = [3]f64{ 0.30, 0.59, 0.11 };
-const epsilon = std.math.floatEps(f64);
+const weights = [3]f32{ 0.30, 0.59, 0.11 };
+// Larger than f32 rounding noise on gray pixels, well below 0.11/255 (~4.3e-4).
+const epsilon: f32 = 1e-6;
 
-fn lightness(rgb: [3]f64) f64 {
+const RecolorParams = struct {
+    l1: f32,
+    l2: f32,
+    dl: f32,
+    abs_dl: f32,
+    has_dl: bool,
+    dark_off: [3]f32,
+    light_off: [3]f32,
+
+    fn init(black: i32, white: i32) RecolorParams {
+        const dark = rgbOf(black);
+        const light = rgbOf(white);
+        const l1 = lightness(dark);
+        const l2 = lightness(light);
+        const dl = l2 - l1;
+        const abs_dl = @abs(dl);
+        return .{
+            .l1 = l1,
+            .l2 = l2,
+            .dl = dl,
+            .abs_dl = abs_dl,
+            .has_dl = abs_dl > epsilon,
+            .dark_off = .{ dark[0] - l1, dark[1] - l1, dark[2] - l1 },
+            .light_off = .{ light[0] - l2, light[1] - l2, light[2] - l2 },
+        };
+    }
+};
+
+fn lightness(rgb: [3]f32) f32 {
     return weights[0] * rgb[0] + weights[1] * rgb[1] + weights[2] * rgb[2];
 }
 
-fn rgbOf(color: i32) [3]f64 {
+fn rgbOf(color: i32) [3]f32 {
     const bits: u32 = @bitCast(color);
     return .{
-        @as(f64, @floatFromInt((bits >> 16) & 0xff)) / 255,
-        @as(f64, @floatFromInt((bits >> 8) & 0xff)) / 255,
-        @as(f64, @floatFromInt(bits & 0xff)) / 255,
+        @as(f32, @floatFromInt((bits >> 16) & 0xff)) / 255.0,
+        @as(f32, @floatFromInt((bits >> 8) & 0xff)) / 255.0,
+        @as(f32, @floatFromInt(bits & 0xff)) / 255.0,
     };
 }
 
-// zathura's colorumax, scaled for the interval [l1, l2].
-fn colorumax(h: [3]f64, l: f64, l1: f64, l2: f64) f64 {
-    if (@abs(h[0]) <= epsilon and @abs(h[1]) <= epsilon and @abs(h[2]) <= epsilon) return 0;
-    if (@abs(l2 - l1) <= epsilon) return 0;
+// zathura's recolor-keephue for opaque colors, simplified using lv == original.
+fn recolorPixel(r_u8: u8, g_u8: u8, b_u8: u8, p: RecolorParams) [3]u8 {
+    const inv255: f32 = 1.0 / 255.0;
+    const rgb = [3]f32{
+        @as(f32, @floatFromInt(r_u8)) * inv255,
+        @as(f32, @floatFromInt(g_u8)) * inv255,
+        @as(f32, @floatFromInt(b_u8)) * inv255,
+    };
+    const orig = lightness(rgb);
+    const h = [3]f32{ rgb[0] - orig, rgb[1] - orig, rgb[2] - orig };
+    const l = orig * p.dl + p.l1;
 
-    const lv = (l - l1) / (l2 - l1);
-    var u = std.math.floatMax(f64);
-    var v = std.math.floatMax(f64);
-    for (h) |hk| {
-        if (hk > epsilon) {
-            u = @min(@abs((1 - l) / hk), u);
-            v = @min(@abs((1 - lv) / hk), v);
-        } else if (hk < -epsilon) {
-            u = @min(@abs(l / hk), u);
-            v = @min(@abs(lv / hk), v);
+    var su: f32 = 0;
+    if (p.has_dl and (@abs(h[0]) > epsilon or @abs(h[1]) > epsilon or @abs(h[2]) > epsilon)) {
+        var u_orig = std.math.floatMax(f32);
+        var u_dest = std.math.floatMax(f32);
+        for (h) |hk| {
+            if (hk > epsilon) {
+                u_orig = @min(@abs((1.0 - orig) / hk), u_orig);
+                u_dest = @min(@abs((1.0 - l) / hk), u_dest);
+            } else if (hk < -epsilon) {
+                u_orig = @min(@abs(orig / hk), u_orig);
+                u_dest = @min(@abs(l / hk), u_dest);
+            }
         }
+        if (u_orig > epsilon) su = @min(u_dest / u_orig, p.abs_dl);
     }
-    v = @abs(l2 - l1) * v;
-    return @min(u, v);
-}
 
-// zathura's recolor-keephue for opaque colors.
-fn recolorPixel(rgb: [3]f64, dark: [3]f64, light: [3]f64) [3]u8 {
-    const l1 = lightness(dark);
-    const l2 = lightness(light);
-    const original = lightness(rgb);
-    const h = [3]f64{ rgb[0] - original, rgb[1] - original, rgb[2] - original };
-
-    const u = colorumax(h, original, 0, 1);
-    const s: f64 = if (@abs(u) > epsilon) 1.0 / u else 0.0;
-    const l = original * (l2 - l1) + l1;
-    const su = s * colorumax(h, l, l1, l2);
-
-    const tr1 = 1 - @max(@max(rgb[0], rgb[1]), rgb[2]);
+    const tr1 = 1.0 - @max(@max(rgb[0], rgb[1]), rgb[2]);
     const tr2 = @min(@min(rgb[0], rgb[1]), rgb[2]);
     var out: [3]u8 = undefined;
     for (0..3) |k| {
-        const value = tr1 * (dark[k] - l1) + tr2 * (light[k] - l2) + (l + su * h[k]);
-        out[k] = @intFromFloat(@round(255 * std.math.clamp(value, 0, 1)));
+        const value = tr1 * p.dark_off[k] + tr2 * p.light_off[k] + (l + su * h[k]);
+        out[k] = @intFromFloat(std.math.clamp(value, 0.0, 1.0) * 255.0 + 0.5);
     }
     return out;
 }
 
+fn recolorSpanSimd(row_pixels: [*]u8, start_x: usize, end_x: usize, p: RecolorParams) void {
+    const Vec = @Vector(4, f32);
+    const ones: Vec = @splat(1.0);
+    const zeros: Vec = @splat(0.0);
+    const half: Vec = @splat(0.5);
+    const inv255: Vec = @splat(1.0 / 255.0);
+    const scale255: Vec = @splat(255.0);
+    const eps_v: Vec = @splat(epsilon);
+    const neg_eps_v: Vec = @splat(-epsilon);
+    const max_v: Vec = @splat(std.math.floatMax(f32));
+    const w0: Vec = @splat(weights[0]);
+    const w1: Vec = @splat(weights[1]);
+    const w2: Vec = @splat(weights[2]);
+    const l1_v: Vec = @splat(p.l1);
+    const dl_v: Vec = @splat(p.dl);
+    const abs_dl_v: Vec = @splat(p.abs_dl);
+    const dark_off_v = [3]Vec{ @splat(p.dark_off[0]), @splat(p.dark_off[1]), @splat(p.dark_off[2]) };
+    const light_off_v = [3]Vec{ @splat(p.light_off[0]), @splat(p.light_off[1]), @splat(p.light_off[2]) };
+
+    var x = start_x;
+    while (x + 4 <= end_x) : (x += 4) {
+        const base = row_pixels + x * 3;
+        const r: Vec = Vec{
+            @floatFromInt(base[0]),
+            @floatFromInt(base[3]),
+            @floatFromInt(base[6]),
+            @floatFromInt(base[9]),
+        } * inv255;
+        const g: Vec = Vec{
+            @floatFromInt(base[1]),
+            @floatFromInt(base[4]),
+            @floatFromInt(base[7]),
+            @floatFromInt(base[10]),
+        } * inv255;
+        const b: Vec = Vec{
+            @floatFromInt(base[2]),
+            @floatFromInt(base[5]),
+            @floatFromInt(base[8]),
+            @floatFromInt(base[11]),
+        } * inv255;
+
+        const orig = w0 * r + w1 * g + w2 * b;
+        const h = [3]Vec{ r - orig, g - orig, b - orig };
+        const l = orig * dl_v + l1_v;
+
+        var su: Vec = zeros;
+        if (p.has_dl) {
+            var u_orig: Vec = max_v;
+            var u_dest: Vec = max_v;
+            var any_h: @Vector(4, bool) = @splat(false);
+            inline for (0..3) |k| {
+                const hk = h[k];
+                const pos = hk > eps_v;
+                const neg = hk < neg_eps_v;
+                const active = pos | neg;
+                any_h = any_h | active;
+                const safe_hk = @select(f32, active, hk, ones);
+                const num_orig = @select(f32, pos, ones - orig, orig);
+                const num_dest = @select(f32, pos, ones - l, l);
+                u_orig = @min(u_orig, @select(f32, active, @abs(num_orig / safe_hk), max_v));
+                u_dest = @min(u_dest, @select(f32, active, @abs(num_dest / safe_hk), max_v));
+            }
+            const valid = any_h & (u_orig > eps_v);
+            const safe_u_orig = @select(f32, valid, u_orig, ones);
+            su = @select(f32, valid, @min(u_dest / safe_u_orig, abs_dl_v), zeros);
+        }
+
+        const tr1 = ones - @max(@max(r, g), b);
+        const tr2 = @min(@min(r, g), b);
+        const out_r: @Vector(4, u32) = @intFromFloat(@min(@max(tr1 * dark_off_v[0] + tr2 * light_off_v[0] + (l + su * h[0]), zeros), ones) * scale255 + half);
+        const out_g: @Vector(4, u32) = @intFromFloat(@min(@max(tr1 * dark_off_v[1] + tr2 * light_off_v[1] + (l + su * h[1]), zeros), ones) * scale255 + half);
+        const out_b: @Vector(4, u32) = @intFromFloat(@min(@max(tr1 * dark_off_v[2] + tr2 * light_off_v[2] + (l + su * h[2]), zeros), ones) * scale255 + half);
+        inline for (0..4) |lane| {
+            base[lane * 3 + 0] = @intCast(out_r[lane]);
+            base[lane * 3 + 1] = @intCast(out_g[lane]);
+            base[lane * 3 + 2] = @intCast(out_b[lane]);
+        }
+    }
+    while (x < end_x) : (x += 1) {
+        const i = x * 3;
+        const out = recolorPixel(row_pixels[i], row_pixels[i + 1], row_pixels[i + 2], p);
+        row_pixels[i] = out[0];
+        row_pixels[i + 1] = out[1];
+        row_pixels[i + 2] = out[2];
+    }
+}
+
 fn recolorKeepHue(self: *Self, pix: [*c]c.fz_pixmap, loaded: LoadedSpread, layout: Layout, ctm: c.fz_matrix) void {
-    const dark = rgbOf(self.config.general.black);
-    const light = rgbOf(self.config.general.white);
+    const params = RecolorParams.init(self.config.general.black, self.config.general.white);
 
     var keep: [2 * max_pictures]c.fz_irect = undefined;
     var keep_len: usize = 0;
@@ -455,41 +568,99 @@ fn recolorKeepHue(self: *Self, pix: [*c]c.fz_pixmap, loaded: LoadedSpread, layou
     const height: usize = @intCast(c.fz_pixmap_height(self.ctx, pix));
     const stride: usize = @intCast(c.fz_pixmap_stride(self.ctx, pix));
     const samples = c.fz_pixmap_samples(self.ctx, pix);
-    // Text pages hold few colors; a key's top bit marks a filled slot.
+    // Text pages hold few colors; switch to SIMD once high color diversity appears.
     const slots = 4096;
+    const simd_miss_threshold = 1024;
     var memo_key = [_]u32{0} ** slots;
     var memo_out: [slots][3]u8 = undefined;
+    var misses: usize = 0;
+    var prev_key: u32 = 0;
+    var prev_out: [3]u8 = undefined;
+
     for (0..height) |y| {
-        for (0..width) |x| {
-            if (keep_len > 0 and insideAny(keep[0..keep_len], x, y)) continue;
-            const i = y * stride + x * 3;
-            const packed_rgb = (@as(u32, samples[i]) << 16) | (@as(u32, samples[i + 1]) << 8) | samples[i + 2];
-            const key = packed_rgb | 0x8000_0000;
-            const slot = (packed_rgb *% 2654435761) >> 20 & (slots - 1);
-            if (memo_key[slot] != key) {
-                const rgb = [3]f64{
-                    @as(f64, @floatFromInt(samples[i])) / 255,
-                    @as(f64, @floatFromInt(samples[i + 1])) / 255,
-                    @as(f64, @floatFromInt(samples[i + 2])) / 255,
-                };
-                memo_out[slot] = recolorPixel(rgb, dark, light);
-                memo_key[slot] = key;
+        const row_pixels = samples + y * stride;
+        const yi: i32 = @intCast(y);
+
+        // Collect x-spans of image rects intersecting this row once per row.
+        var skip: [2 * max_pictures][2]usize = undefined;
+        var skip_len: usize = 0;
+        for (keep[0..keep_len]) |r| {
+            if (yi < r.y0 or yi >= r.y1) continue;
+            // A picture can lie wholly left or right of this tile.
+            const x0: usize = @intCast(@max(0, r.x0));
+            const x1: usize = @intCast(@max(0, @min(@as(i32, @intCast(width)), r.x1)));
+            if (x0 < x1) {
+                skip[skip_len] = .{ x0, x1 };
+                skip_len += 1;
             }
-            const out = memo_out[slot];
-            samples[i] = out[0];
-            samples[i + 1] = out[1];
-            samples[i + 2] = out[2];
+        }
+        // Sort the tiny list of intersecting x-intervals (insertion sort).
+        if (skip_len > 1) {
+            for (1..skip_len) |idx| {
+                const cur = skip[idx];
+                var j = idx;
+                while (j > 0 and skip[j - 1][0] > cur[0]) : (j -= 1) skip[j] = skip[j - 1];
+                skip[j] = cur;
+            }
+        }
+
+        var cursor: usize = 0;
+        var interval_idx: usize = 0;
+        while (cursor < width) {
+            var span_end = width;
+            while (interval_idx < skip_len) {
+                const iv = skip[interval_idx];
+                if (iv[1] <= cursor) {
+                    interval_idx += 1;
+                    continue;
+                }
+                if (iv[0] <= cursor) {
+                    cursor = iv[1];
+                    interval_idx += 1;
+                    continue;
+                }
+                span_end = iv[0];
+                break;
+            }
+            if (cursor >= span_end) break;
+
+            if (misses >= simd_miss_threshold) {
+                recolorSpanSimd(row_pixels, cursor, span_end, params);
+            } else {
+                var x = cursor;
+                while (x < span_end) : (x += 1) {
+                    const i = x * 3;
+                    const r = row_pixels[i];
+                    const g = row_pixels[i + 1];
+                    const b = row_pixels[i + 2];
+                    const packed_rgb = (@as(u32, r) << 16) | (@as(u32, g) << 8) | b;
+                    const key = packed_rgb | 0x8000_0000;
+                    if (key == prev_key) {
+                        row_pixels[i] = prev_out[0];
+                        row_pixels[i + 1] = prev_out[1];
+                        row_pixels[i + 2] = prev_out[2];
+                        continue;
+                    }
+                    const slot = (packed_rgb *% 2654435761) >> 20 & (slots - 1);
+                    if (memo_key[slot] != key) {
+                        misses += 1;
+                        if (misses >= simd_miss_threshold) {
+                            recolorSpanSimd(row_pixels, x, span_end, params);
+                            break;
+                        }
+                        memo_out[slot] = recolorPixel(r, g, b, params);
+                        memo_key[slot] = key;
+                    }
+                    prev_key = key;
+                    prev_out = memo_out[slot];
+                    row_pixels[i] = prev_out[0];
+                    row_pixels[i + 1] = prev_out[1];
+                    row_pixels[i + 2] = prev_out[2];
+                }
+            }
+            cursor = span_end;
         }
     }
-}
-
-fn insideAny(rects: []const c.fz_irect, x: usize, y: usize) bool {
-    const xi: i32 = @intCast(x);
-    const yi: i32 = @intCast(y);
-    for (rects) |r| {
-        if (xi >= r.x0 and xi < r.x1 and yi >= r.y0 and yi < r.y1) return true;
-    }
-    return false;
 }
 
 pub const max_hits = 256;

@@ -1,13 +1,13 @@
 const Self = @This();
 const std = @import("std");
 const fastb64z = @import("fastb64z");
+const FastZlib = @import("FastZlib.zig");
 const Config = @import("config/Config.zig");
 const PdfHandler = @import("handlers/PdfHandler.zig");
 const Snapshot = @import("services/PdfSnapshot.zig");
 const c = PdfHandler.c;
 const Graphics = @import("Graphics.zig");
 const Transport = Graphics.Transport;
-const zlib = @cImport(@cInclude("zlib.h"));
 
 pub const Key = struct { unit: u16, row: u16, col: u16, tint: u64 = 0 };
 pub const Mark = struct { rect: c.fz_irect, color: [4]u8 };
@@ -20,6 +20,10 @@ pub const Request = struct {
     mark_count: usize = 0,
 };
 pub const capacity = 32;
+const max_workers = 2;
+const completed_capacity = max_workers * 2;
+const pool_capacity = 2;
+const max_pooled_buffer = 4 * 1024 * 1024;
 
 pub const Settings = struct {
     generation: u64,
@@ -33,16 +37,19 @@ pub const Settings = struct {
 };
 
 pub const Image = struct {
-    data: []u8,
+    data: std.ArrayList(u8) = .empty,
     file: ?[]u8 = null,
     format: u8,
     width: usize,
     height: usize,
     compressed: bool,
 
-    pub fn deinit(self: Image, allocator: std.mem.Allocator) void {
-        allocator.free(self.data);
-        if (self.file) |path| disposeFile(allocator, path);
+    pub fn deinit(self: *Image, allocator: std.mem.Allocator) void {
+        self.data.deinit(allocator);
+        if (self.file) |path| {
+            disposeFile(allocator, path);
+            self.file = null;
+        }
     }
 
     pub fn transmitFile(self: Image, batch: *Graphics.TmuxBatch, id: u32, cols: usize, rows: usize) !void {
@@ -58,10 +65,11 @@ pub const Image = struct {
 
     // Write a whole multipart image before allowing any other TTY output.
     pub fn transmit(self: Image, w: *std.Io.Writer, id: u32) !void {
+        const bytes = self.data.items;
         var start: usize = 0;
         while (true) {
-            const end = @min(start + 4096, self.data.len);
-            const more: u8 = if (end < self.data.len) 1 else 0;
+            const end = @min(start + 4096, bytes.len);
+            const more: u8 = if (end < bytes.len) 1 else 0;
             if (start == 0) {
                 try w.print("\x1b_Ga=t,f={d},s={d},v={d},i={d},q=2,m={d}{s};", .{
                     self.format, self.width, self.height, id, more, if (self.compressed) ",o=z" else "",
@@ -69,7 +77,7 @@ pub const Image = struct {
             } else {
                 try w.print("\x1b_Gm={d};", .{more});
             }
-            try w.writeAll(self.data[start..end]);
+            try w.writeAll(bytes[start..end]);
             try w.writeAll("\x1b\\");
             if (more == 0) break;
             start = end;
@@ -107,20 +115,20 @@ pub const Encoder = struct {
         self.packed_rows.deinit(self.allocator);
     }
 
-    fn pixmap(self: *Encoder, ctx: [*c]c.fz_context, pix: [*c]c.fz_pixmap, transport: Transport) !Image {
+    fn pixmap(self: *Encoder, ctx: [*c]c.fz_context, pix: [*c]c.fz_pixmap, transport: Transport, recycled: *std.ArrayList(u8)) !Image {
         const width: usize = @intCast(c.fz_pixmap_width(ctx, pix));
         const height: usize = @intCast(c.fz_pixmap_height(ctx, pix));
         const stride: usize = @intCast(c.fz_pixmap_stride(ctx, pix));
         const samples = c.fz_pixmap_samples(ctx, pix);
         const row_len = width * 3;
         const raw_len = row_len * height;
-        if (stride == row_len) return self.encodePixels(24, width, height, samples[0..raw_len], transport);
+        if (stride == row_len) return self.encodePixels(24, width, height, samples[0..raw_len], transport, recycled);
 
         try self.packed_rows.resize(self.allocator, raw_len);
         for (0..height) |y| {
             @memcpy(self.packed_rows.items[y * row_len ..][0..row_len], samples[y * stride ..][0..row_len]);
         }
-        return self.encodePixels(24, width, height, self.packed_rows.items, transport);
+        return self.encodePixels(24, width, height, self.packed_rows.items, transport, recycled);
     }
 
     // Deflate flat text strips. Sampling avoids spending CPU on noisy scans.
@@ -137,21 +145,20 @@ pub const Encoder = struct {
         if (flat < sample_count * 7 / 8) return null;
 
         self.compressed.resize(self.allocator, pixels_data.len / 2) catch return null;
-        var size: c_ulong = @intCast(self.compressed.items.len);
-        const result = zlib.compress2(self.compressed.items.ptr, &size, pixels_data.ptr, @intCast(pixels_data.len), zlib.Z_BEST_SPEED);
-        return if (result == zlib.Z_OK) self.compressed.items[0..@intCast(size)] else null;
+        return FastZlib.compress(self.compressed.items, pixels_data, channels);
     }
 
     pub fn pixels(self: *Encoder, format: u8, width: usize, height: usize, data: []const u8) !Image {
-        return self.encodePixels(format, width, height, data, .direct);
+        var empty: std.ArrayList(u8) = .empty;
+        errdefer empty.deinit(self.allocator);
+        return self.encodePixels(format, width, height, data, .direct, &empty);
     }
 
-    fn encodePixels(self: *Encoder, format: u8, width: usize, height: usize, data: []const u8, transport: Transport) !Image {
+    fn encodePixels(self: *Encoder, format: u8, width: usize, height: usize, data: []const u8, transport: Transport, recycled: *std.ArrayList(u8)) !Image {
         const compressed = self.compress(data, format / 8);
         const payload = compressed orelse data;
         if (transport == .tmux) {
             return .{
-                .data = &.{},
                 .file = try writeTileFile(self.allocator, payload),
                 .format = format,
                 .width = width,
@@ -160,9 +167,11 @@ pub const Encoder = struct {
             };
         }
         const encoder = fastb64z.standard.Encoder;
-        const encoded = try self.allocator.alloc(u8, encoder.calcSize(payload.len));
-        _ = encoder.encode(encoded, payload);
-        return .{ .data = encoded, .format = format, .width = width, .height = height, .compressed = compressed != null };
+        try recycled.resize(self.allocator, encoder.calcSize(payload.len));
+        _ = encoder.encode(recycled.items, payload);
+        const out = recycled.*;
+        recycled.* = .empty;
+        return .{ .data = out, .format = format, .width = width, .height = height, .compressed = compressed != null };
     }
 };
 
@@ -181,31 +190,51 @@ allocator: std.mem.Allocator,
 path: []const u8,
 config: Config,
 mutex: std.Thread.Mutex = .{},
-// One condition per waiting thread: a timed wait that expires can consume a
-// signal meant for the other thread, which would then sleep with work queued.
+// Separate conditions for workers vs main thread so a timed wait on the main
+// thread never consumes a wake-up meant for workers.
 wake: std.Thread.Condition = .{},
 finished: std.Thread.Condition = .{},
 settings: ?Settings = null,
 pending: [capacity]Pending = undefined,
 count: usize = 0,
-active: ?Job = null,
-completed: ?Result = null,
+active: [max_workers]?Job = @splat(null),
+active_count: usize = 0,
+completed: [completed_capacity]Result = undefined,
+completed_head: usize = 0,
+completed_len: usize = 0,
+doc_unopened: usize = 0,
+free_buffers: [pool_capacity]std.ArrayList(u8) = undefined,
+free_count: usize = 0,
 stopping: bool = false,
-thread: std.Thread = undefined,
+threads: [max_workers]std.Thread = undefined,
+worker_count: usize = 0,
 
 pub fn launch(self: *Self) !void {
-    self.thread = try std.Thread.spawn(.{}, run, .{self});
+    const cpus = std.Thread.getCpuCount() catch 1;
+    const target: usize = @min(max_workers, @max(1, cpus));
+    const store_size = @max(16 * 1024 * 1024, (64 * 1024 * 1024) / target);
+    errdefer self.stop();
+    for (0..target) |i| {
+        self.threads[i] = try std.Thread.spawn(.{}, run, .{ self, i, store_size });
+        self.worker_count += 1;
+    }
 }
 
 pub fn stop(self: *Self) void {
     self.mutex.lock();
     self.stopping = true;
-    self.wake.signal();
+    self.wake.broadcast();
     self.mutex.unlock();
-    self.thread.join();
+    for (0..self.worker_count) |i| self.threads[i].join();
+    self.worker_count = 0;
     self.clearPending();
-    if (self.settings) |settings| settings.snapshot.release();
-    if (self.completed) |result| if (result.image) |image| image.deinit(self.allocator);
+    self.clearCompleted(false);
+    for (0..self.free_count) |i| self.free_buffers[i].deinit(self.allocator);
+    self.free_count = 0;
+    if (self.settings) |settings| {
+        settings.snapshot.release();
+        self.settings = null;
+    }
 }
 
 pub fn replace(self: *Self, settings: Settings, requests: []const Request, marks: []const Mark) !void {
@@ -213,20 +242,38 @@ pub fn replace(self: *Self, settings: Settings, requests: []const Request, marks
     defer self.mutex.unlock();
     if (self.settings == null or self.settings.?.snapshot != settings.snapshot) {
         settings.snapshot.retain();
-        if (self.settings) |previous| previous.snapshot.release();
+        if (self.settings) |previous| {
+            previous.snapshot.unlink();
+            previous.snapshot.release();
+        }
+        self.doc_unopened = self.worker_count;
+    }
+    if (self.settings == null or self.settings.?.generation != settings.generation) {
+        self.clearCompleted(true);
     }
     self.settings = settings;
     self.clearPending();
     for (requests) |request| {
         const job: Job = .{ .request = request, .generation = settings.generation };
-        if (matches(self.active, job) or matches(if (self.completed) |result| result.job else null, job)) continue;
+        if (self.isInFlight(job)) continue;
         self.pending[self.count] = .{
             .request = request,
             .marks = if (request.mark_count != 0) try self.allocator.dupe(Mark, marks[request.mark_start..][0..request.mark_count]) else &.{},
         };
         self.count += 1;
     }
-    self.wake.signal();
+    self.wake.broadcast();
+}
+
+fn isInFlight(self: *const Self, job: Job) bool {
+    for (self.active[0..self.worker_count]) |slot| {
+        if (matches(slot, job)) return true;
+    }
+    for (0..self.completed_len) |offset| {
+        const idx = (self.completed_head + offset) % completed_capacity;
+        if (matches(self.completed[idx].job, job)) return true;
+    }
+    return false;
 }
 
 fn matches(other: ?Job, job: Job) bool {
@@ -234,13 +281,50 @@ fn matches(other: ?Job, job: Job) bool {
     return candidate.generation == job.generation and std.meta.eql(candidate.request.key, job.request.key);
 }
 
+pub fn hasCompleted(self: *Self) bool {
+    self.mutex.lock();
+    defer self.mutex.unlock();
+    return self.completed_len > 0;
+}
+
 pub fn take(self: *Self) ?Result {
     self.mutex.lock();
     defer self.mutex.unlock();
-    const result = self.completed orelse return null;
-    self.completed = null;
-    self.clearPending();
+    if (self.completed_len == 0) return null;
+    const was_full = self.completed_len + self.active_count >= completed_capacity;
+    const result = self.completed[self.completed_head];
+    self.completed_head = (self.completed_head + 1) % completed_capacity;
+    self.completed_len -= 1;
+    if (was_full and self.count > 0) self.wake.broadcast();
     return result;
+}
+
+pub fn recycle(self: *Self, image: *Image) void {
+    if (image.file) |path| {
+        disposeFile(self.allocator, path);
+        image.file = null;
+    }
+    if (image.data.capacity == 0) return;
+    self.mutex.lock();
+    self.recycleBufferLocked(&image.data);
+    self.mutex.unlock();
+}
+
+fn acquireBufferLocked(self: *Self) std.ArrayList(u8) {
+    if (self.free_count == 0) return .empty;
+    self.free_count -= 1;
+    return self.free_buffers[self.free_count];
+}
+
+fn recycleBufferLocked(self: *Self, buf: *std.ArrayList(u8)) void {
+    if (buf.capacity > 0 and buf.capacity <= max_pooled_buffer and self.free_count < pool_capacity) {
+        buf.clearRetainingCapacity();
+        self.free_buffers[self.free_count] = buf.*;
+        self.free_count += 1;
+        buf.* = .empty;
+    } else {
+        buf.deinit(self.allocator);
+    }
 }
 
 fn clearPending(self: *Self) void {
@@ -248,17 +332,36 @@ fn clearPending(self: *Self) void {
     self.count = 0;
 }
 
+fn clearCompleted(self: *Self, reuse_buffers: bool) void {
+    for (0..self.completed_len) |offset| {
+        const idx = (self.completed_head + offset) % completed_capacity;
+        if (self.completed[idx].image) |*image| {
+            if (image.file) |path| {
+                disposeFile(self.allocator, path);
+                image.file = null;
+            }
+            if (reuse_buffers) {
+                self.recycleBufferLocked(&image.data);
+            } else {
+                image.data.deinit(self.allocator);
+            }
+        }
+    }
+    self.completed_head = 0;
+    self.completed_len = 0;
+}
+
 /// Rendering can wake the view early; input is checked again within 1 ms.
 pub fn waitForWork(self: *Self) bool {
     self.mutex.lock();
     defer self.mutex.unlock();
-    if (self.completed != null) return true;
-    if (self.active == null and self.count == 0) return false;
+    if (self.completed_len > 0) return true;
+    if (self.active_count == 0 and self.count == 0) return false;
     self.finished.timedWait(&self.mutex, std.time.ns_per_ms) catch {};
     return true;
 }
 
-fn run(self: *Self) void {
+fn run(self: *Self, worker_id: usize, store_size: usize) void {
     var config = self.config;
     var pdf: ?PdfHandler = null;
     defer if (pdf) |*handler| handler.deinit();
@@ -268,41 +371,77 @@ fn run(self: *Self) void {
 
     while (true) {
         self.mutex.lock();
-        while (!self.stopping and (self.count == 0 or self.completed != null)) self.wake.wait(&self.mutex);
+        while (!self.stopping) {
+            const need_doc = self.settings != null and (document == null or document.? != self.settings.?.document);
+            const can_job = !need_doc and self.count > 0 and self.completed_len + self.active_count < completed_capacity;
+            if (need_doc or can_job) break;
+            self.wake.wait(&self.mutex);
+        }
         if (self.stopping) {
             self.mutex.unlock();
             return;
         }
         const settings = self.settings.?;
+        const need_doc = document == null or document.? != settings.document;
+        if (need_doc) {
+            settings.snapshot.retain();
+            self.mutex.unlock();
+
+            config.general = settings.general;
+            if (pdf) |*handler| handler.deinit();
+            pdf = PdfHandler.initWithStore(self.allocator, self.path, &config, store_size, settings.snapshot) catch null;
+
+            self.mutex.lock();
+            if (self.settings != null and self.settings.?.document == settings.document) {
+                if (self.doc_unopened > 0) self.doc_unopened -= 1;
+                if (self.doc_unopened == 0) settings.snapshot.unlink();
+            } else {
+                settings.snapshot.unlink();
+            }
+            self.mutex.unlock();
+
+            settings.snapshot.release();
+            document = settings.document;
+            continue;
+        }
+
         const pending = self.pending[0];
         const job: Job = .{ .request = pending.request, .generation = settings.generation };
         self.count -= 1;
         std.mem.copyForwards(Pending, self.pending[0..self.count], self.pending[1 .. self.count + 1]);
-        self.active = job;
-        const new_document = document == null or document.? != settings.document;
-        if (new_document) settings.snapshot.retain();
+        self.active[worker_id] = job;
+        self.active_count += 1;
+        var recycled = if (settings.transport == .direct) self.acquireBufferLocked() else std.ArrayList(u8).empty;
         self.mutex.unlock();
 
         config.general = settings.general;
-        if (new_document) {
-            defer settings.snapshot.release();
-            if (pdf) |*handler| handler.deinit();
-            pdf = PdfHandler.initWithStore(self.allocator, self.path, &config, 64 * 1024 * 1024, settings.snapshot) catch null;
-            if (pdf != null) settings.snapshot.unlink();
-            document = settings.document;
-        }
-        const image = if (pdf) |*handler| render(handler, &encoder, job.request, settings, pending.marks) else null;
+        var image = if (pdf) |*handler| render(handler, &encoder, job.request, settings, pending.marks, &recycled) else null;
         self.allocator.free(pending.marks);
 
         self.mutex.lock();
-        self.active = null;
-        self.completed = .{ .job = job, .image = image };
-        self.finished.signal();
+        if (recycled.capacity > 0) self.recycleBufferLocked(&recycled);
+        self.active[worker_id] = null;
+        self.active_count -= 1;
+        if (self.settings == null or self.settings.?.generation != job.generation) {
+            if (image) |*stale| {
+                if (stale.file) |path| {
+                    disposeFile(self.allocator, path);
+                    stale.file = null;
+                }
+                self.recycleBufferLocked(&stale.data);
+            }
+            if (self.active_count == 0 and self.count == 0) self.finished.signal();
+        } else {
+            const tail = (self.completed_head + self.completed_len) % completed_capacity;
+            self.completed[tail] = .{ .job = job, .image = image };
+            self.completed_len += 1;
+            self.finished.signal();
+        }
         self.mutex.unlock();
     }
 }
 
-fn render(pdf: *PdfHandler, encoder: *Encoder, request: Request, settings: Settings, marks: []const Mark) ?Image {
+fn render(pdf: *PdfHandler, encoder: *Encoder, request: Request, settings: Settings, marks: []const Mark, recycled: *std.ArrayList(u8)) ?Image {
     pdf.dual_page = settings.dual_page;
     pdf.rotation = settings.rotation;
     const pix = pdf.renderTile(request.key.unit, settings.zoom, request.area) orelse return null;
@@ -322,5 +461,5 @@ fn render(pdf: *PdfHandler, encoder: *Encoder, request: Request, settings: Setti
             }
         }
     }
-    return encoder.pixmap(pdf.ctx, pix, settings.transport) catch null;
+    return encoder.pixmap(pdf.ctx, pix, settings.transport, recycled) catch null;
 }

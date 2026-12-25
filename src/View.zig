@@ -789,13 +789,12 @@ pub fn present(self: *Self, w: *Writer, worker: *RenderWorker, show: bool) !bool
     const overlay_changed = moved or highlights_changed;
     const repaint_tiles = self.transport == .tmux and highlights_changed;
     if (repaint_tiles and self.previous_highlights != null and self.placed.count() != 0) self.holding_viewport = true;
-    var result = worker.take();
-    defer if (result) |ready_tile| if (ready_tile.image) |image| image.deinit(self.allocator);
-    if (!moved and !overlay_changed and result == null) return false;
+    const has_completed = worker.hasCompleted();
+    if (!moved and !overlay_changed and !has_completed) return false;
 
     var visible_buf: [max_visible]Visible = undefined;
     const units = if (frame.show) self.visible(&visible_buf) else visible_buf[0..0];
-    const replan = moved or result != null or repaint_tiles;
+    const replan = moved or has_completed or repaint_tiles;
     if (replan) {
         self.tick +%= 1;
         self.tile_marks.clearRetainingCapacity();
@@ -836,52 +835,56 @@ pub fn present(self: *Self, w: *Writer, worker: *RenderWorker, show: bool) !bool
         }
     }
     self.doomed.shrinkRetainingCapacity(retired);
-    var upload: ?Request = null;
-    if (result) |ready_tile| {
-        if (ready_tile.job.generation == self.generation) {
+    if (replan) {
+        while (worker.take()) |ready_const| {
+            var ready_tile = ready_const;
+            defer if (ready_tile.image) |*image| worker.recycle(image);
+            if (ready_tile.job.generation != self.generation) continue;
+            var matched: ?Request = null;
             for (self.requests[0..self.request_count], 0..) |request, i| {
                 if (!std.meta.eql(request.key, ready_tile.job.request.key)) continue;
+                matched = request;
                 self.request_count -= 1;
                 std.mem.copyForwards(Request, self.requests[i..self.request_count], self.requests[i + 1 .. self.request_count + 1]);
-                if (ready_tile.image != null) {
-                    if (try self.reserve(w, request.bytes, request.visible)) upload = request;
-                } else {
-                    try self.failed.put(request.key, {});
-                }
                 break;
             }
+            const request = matched orelse continue;
+            if (ready_tile.image != null) {
+                if (try self.reserve(w, request.bytes, request.visible)) {
+                    try self.tiles.ensureUnusedCapacity(1);
+                    const id = self.nextImageId();
+                    const image = ready_tile.image.?;
+                    if (image.file != null) {
+                        try self.files.putNoClobber(id, .{ .image = image });
+                        ready_tile.image.?.file = null;
+                        ready_tile.image.?.data = .empty;
+                    } else {
+                        try image.transmit(w, id);
+                    }
+                    self.tiles.putAssumeCapacityNoClobber(request.key, .{
+                        .id = id,
+                        .bytes = request.bytes,
+                        .visible = if (request.visible) self.tick else 0,
+                        .nearby = self.tick,
+                    });
+                    self.appendNewest(request.key, self.tiles.getPtr(request.key).?);
+                    self.tile_bytes += request.bytes;
+                }
+            } else {
+                try self.failed.put(request.key, {});
+            }
         }
-    }
 
-    if (replan) try worker.replace(.{
-        .generation = self.generation,
-        .document = self.document,
-        .transport = self.transport,
-        .snapshot = self.pdf.snapshot,
-        .zoom = self.zoom,
-        .dual_page = self.pdf.dual_page,
-        .rotation = self.pdf.rotation,
-        .general = self.config.general,
-    }, self.requests[0..self.request_count], self.tile_marks.items);
-
-    if (upload) |request| {
-        try self.tiles.ensureUnusedCapacity(1);
-        const id = self.nextImageId();
-        const image = result.?.image.?;
-        if (image.file != null) {
-            try self.files.putNoClobber(id, .{ .image = image });
-            result.?.image.?.file = null;
-        } else {
-            try image.transmit(w, id);
-        }
-        self.tiles.putAssumeCapacityNoClobber(request.key, .{
-            .id = id,
-            .bytes = request.bytes,
-            .visible = if (request.visible) self.tick else 0,
-            .nearby = self.tick,
-        });
-        self.appendNewest(request.key, self.tiles.getPtr(request.key).?);
-        self.tile_bytes += request.bytes;
+        try worker.replace(.{
+            .generation = self.generation,
+            .document = self.document,
+            .transport = self.transport,
+            .snapshot = self.pdf.snapshot,
+            .zoom = self.zoom,
+            .dual_page = self.pdf.dual_page,
+            .rotation = self.pdf.rotation,
+            .general = self.config.general,
+        }, self.requests[0..self.request_count], self.tile_marks.items);
     }
 
     // Keep old placements until the whole new viewport can be placed at once.
@@ -1041,8 +1044,8 @@ fn placeHighlight(self: *Self, w: *Writer, rect: c.fz_irect, kind: Overlay, next
         };
         var encoder: RenderWorker.Encoder = .{ .allocator = self.allocator };
         defer encoder.deinit();
-        const image = try encoder.pixels(32, selection_width, selection_height, pixels);
-        defer self.allocator.free(image.data);
+        var image = try encoder.pixels(32, selection_width, selection_height, pixels);
+        defer image.deinit(self.allocator);
         const id = self.nextImageId();
         try image.transmit(w, id);
         self.overlay_images[slot] = id;
@@ -1069,7 +1072,8 @@ fn placeHighlight(self: *Self, w: *Writer, rect: c.fz_irect, kind: Overlay, next
 
 fn disposeImage(self: *Self, w: *Writer, id: u32) !void {
     if (self.files.fetchRemove(id)) |entry| {
-        entry.value.image.deinit(self.allocator);
+        var image = entry.value.image;
+        image.deinit(self.allocator);
         if (entry.value.sent) {
             // The old placeholder grid may still be on screen; retire its images after the redraw.
             try self.retired_images.append(self.allocator, id);

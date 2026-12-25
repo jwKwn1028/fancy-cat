@@ -93,7 +93,7 @@ fn publish(self: *Self, result: Result) void {
 fn load(self: *Self) !PdfHandler {
     const snapshot = try Snapshot.capture(self.allocator, self.path, &self.stopping);
     defer snapshot.release();
-    var pdf = try PdfHandler.initWithStore(self.allocator, self.path, self.config, PdfHandler.c.FZ_STORE_UNLIMITED, snapshot);
+    var pdf = try PdfHandler.initWithStore(self.allocator, self.path, self.config, PdfHandler.main_store_size, snapshot);
     errdefer pdf.deinit();
     // A page count alone may succeed on a PDF with an incomplete page tree.
     const c = PdfHandler.c;
