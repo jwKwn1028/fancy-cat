@@ -13,6 +13,10 @@ Visit #link("https://example.com/fancy")[an external page].
 #link("mailto:reader@example.com")[Email] —
 #link("file:///tmp/fancy-cat-link-example.txt")[Local file] —
 #link("fancy-example:sample")[Custom handler].
+
+#link("Library/Attached%20Paper.pdf#page=3")[Attached PDF] —
+#link("Library/Missing.pdf")[Missing PDF] —
+#link("../Outside.pdf")[Outside PDF].
 #pagebreak()
 = Methods <methods>
 We measure quantum noise.

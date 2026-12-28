@@ -114,6 +114,9 @@ starting page and copies it to the clipboard on release. Double-click a word
 to select and copy it. The selection stays visible until another left press,
 Escape, or a document reload. The terminal must allow OSC 52 clipboard writes.
 
+Links to PDFs in or below the document's folder open in a tmux split, a Ghostty
+(1.4+) tab, or the default viewer.
+
 A left drag from blank space pans the view. Shift+wheel pans horizontally and
 Ctrl+wheel zooms. Ctrl+click runs inverse search on release. Ctrl+L runs the
 `inverse_search` action at the last pointer position over a page, or at the view

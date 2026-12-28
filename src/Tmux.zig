@@ -64,6 +64,20 @@ pub fn paneShown(allocator: std.mem.Allocator) bool {
     return std.mem.eql(u8, std.mem.trim(u8, result.stdout, " \r\n\t"), "1");
 }
 
+/// Run `command` in a new pane on the right.
+pub fn splitRight(allocator: std.mem.Allocator, directory: []const u8, command: []const []const u8) !void {
+    const pane = std.posix.getenv("TMUX_PANE") orelse return error.SplitFailed;
+    // tmux runs a single word through a shell.
+    if (pane.len == 0 or command.len < 2) return error.SplitFailed;
+    const argv = try std.mem.concat(allocator, []const u8, &.{ &.{ "tmux", "split-window", "-h", "-t", pane }, command });
+    defer allocator.free(argv);
+    // Not -c, which expands formats, even #(commands).
+    const result = try std.process.Child.run(.{ .allocator = allocator, .argv = argv, .cwd = directory });
+    allocator.free(result.stdout);
+    allocator.free(result.stderr);
+    if (result.term != .Exited or result.term.Exited != 0) return error.SplitFailed;
+}
+
 pub const cell_limit = 256;
 const placeholder = "\u{10eeee}";
 const max_grapheme = placeholder.len + 3 * 4;

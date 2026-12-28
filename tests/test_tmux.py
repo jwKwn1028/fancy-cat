@@ -210,6 +210,29 @@ with tempfile.TemporaryDirectory(prefix="fancy-cat-tmux-test-") as directory:
         tmux("select-window", "-t", "viewer:0")
         term.pump(0.6)
 
+        # A linked PDF opens on the right.
+        linked = root / "Library/Attached Paper.pdf"
+        linked.parent.mkdir()
+        shutil.copyfile(FIXTURE, linked)
+        term.send("\x1b", 0.1)
+        term.send("2G", 0.4)
+        others = set(tmux("list-panes", "-t", viewer_pane, "-F", "#{pane_id}").split())
+        term.send("f6", 1.5)
+        added = set(tmux("list-panes", "-t", viewer_pane, "-F", "#{pane_id}").split()) - others
+        assert len(added) == 1, "the linked PDF did not open in one new pane"
+        split = added.pop()
+
+        def about(target, field):
+            return tmux("display-message", "-p", "-t", target, "#{%s}" % field).strip()
+
+        assert about(split, "pane_title") == "Attached Paper.pdf", "the split does not show the linked PDF"
+        assert about(split, "pane_active") == "1", "the split is not active"
+        assert Path(about(split, "pane_current_path")) == linked.parent.resolve(), "the split is not in the PDF's folder"
+        assert int(about(split, "pane_left")) > int(about(viewer_pane, "pane_left")), "the split is not on the right"
+        assert "P3/5" in tmux("capture-pane", "-p", "-t", split), "the split is not at the linked page"
+        term.send("q", 0.6)
+        assert set(tmux("list-panes", "-t", viewer_pane, "-F", "#{pane_id}").split()) == others, "quitting left the split open"
+
         # Hidden panes lose uploads; only the active pane gets focus-in.
         viewer = "exec " + shlex.join([BINARY, PDF])
         tmux("new-session", "-d", "-s", "split", "sleep 30")
@@ -243,4 +266,4 @@ with tempfile.TemporaryDirectory(prefix="fancy-cat-tmux-test-") as directory:
         tmux("kill-server", check=False)
         os.close(term.fd)
 
-print("PASS: real tmux graphics, input, hxp-style split and remote jump, reload, focus, hidden splits and reattach")
+print("PASS: real tmux graphics, input, hxp-style split and remote jump, linked PDF in a split, reload, focus, hidden splits and reattach")

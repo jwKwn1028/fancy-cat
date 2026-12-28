@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import tempfile
 
@@ -52,8 +53,15 @@ with tempfile.TemporaryDirectory(prefix="fancy-cat-mouse-") as directory:
     opener.chmod(0o755)
     env = dict(os.environ, HOME=str(root), XDG_CONFIG_HOME=str(config.parent.parent),
                XDG_STATE_HOME=str(root / "state"), TERM="xterm-256color",
-               PATH=f"{root}:/usr/bin:/bin", FANCY_LINK_LOG=str(log))
-    v = Viewer(str(Path(sys.argv[1]).resolve()), [str(PDF), "2"], env, pixel_mouse=True)
+               PATH=f"{root}:/usr/bin:/bin", FANCY_LINK_LOG=str(log),
+               TERM_PROGRAM="")  # not Ghostty, where a linked PDF opens in a tab
+    catalog = root / "catalog/Catalog.pdf"
+    attachment = catalog.parent / "Library/Attached Paper.pdf"
+    attachment.parent.mkdir(parents=True)
+    shutil.copyfile(PDF, catalog)
+    shutil.copyfile(PDF, attachment)
+    shutil.copyfile(PDF, root / "Outside.pdf")
+    v = Viewer(str(Path(sys.argv[1]).resolve()), [str(catalog), "2"], env, pixel_mouse=True)
     v.pump(2.0)
     assert b"1002;1003;1004;1016h" in v.raw, "pixel mouse mode"
 
@@ -74,8 +82,17 @@ with tempfile.TemporaryDirectory(prefix="fancy-cat-mouse-") as directory:
     assert log.read_text().splitlines() == opened, "mailto link did not open"
     for key in ("f4", "f5"):
         v.send(key, 0.35)
-        assert "Only HTTP, HTTPS and mailto links" in v.line(ROWS - 1), "missing notice for blocked URI"
+        assert "Only HTTP, HTTPS, mailto and nearby PDF links" in v.line(ROWS - 1), "missing notice for blocked URI"
         assert log.read_text().splitlines() == opened, "blocked URI reached xdg-open"
+    v.send("f6", 0.35)
+    opened.append(str(attachment.resolve()))
+    assert log.read_text().splitlines() == opened, "failed to open catalog-relative PDF"
+    v.send("f7", 0.35)
+    assert "Could not open linked PDF: not found" in v.line(ROWS - 1), "missing PDF notice"
+    assert log.read_text().splitlines() == opened, "missing PDF reached xdg-open"
+    v.send("f8", 0.35)
+    assert "Could not open linked PDF: outside this document's folder" in v.line(ROWS - 1), "escaping PDF notice"
+    assert log.read_text().splitlines() == opened, "PDF outside the catalog directory reached xdg-open"
     v.send("\x1b", 0.25)
 
     before = v.compose(None)

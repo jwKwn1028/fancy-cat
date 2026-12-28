@@ -17,6 +17,7 @@ const Positions = @import("services/Positions.zig");
 const Spawn = @import("utilities/Spawn.zig");
 
 const Preview = @import("services/Preview.zig");
+const PdfLink = @import("services/PdfLink.zig");
 
 pub const panic = vaxis.panic_handler;
 
@@ -885,11 +886,19 @@ pub const Context = struct {
     }
 
     pub fn followLink(self: *Self, uri: [:0]const u8) void {
+        if (PdfLink.relativePath(uri)) |path| {
+            const document = self.absolute_path orelse self.document_handler.getPath();
+            PdfLink.open(self.allocator, self.document_handler.pdf_handler.ctx, uri, path, document, self.view.transport == .tmux) catch |err| {
+                self.showMessage("Could not open linked PDF: {s}", .{PdfLink.reason(err)});
+            };
+            return;
+        }
+
         const pdf = &self.document_handler.pdf_handler;
         const c = PdfHandler.c;
         if (c.fz_is_external_link(pdf.ctx, uri.ptr) != 0) {
             if (!canOpenExternalLink(uri)) {
-                self.showMessage("Only HTTP, HTTPS and mailto links can be opened", .{});
+                self.showMessage("Only HTTP, HTTPS, mailto and nearby PDF links can be opened", .{});
                 return;
             }
             Spawn.detached(self.allocator, &.{ "xdg-open", uri }, null, null) catch |err| {

@@ -1,4 +1,5 @@
 #include "fitz-z.h"
+#include "mupdf/pdf.h"
 
 int fz_register_document_handlers_z(fz_context *ctx) {
   fz_try(ctx) { fz_register_document_handlers(ctx); }
@@ -13,6 +14,9 @@ fz_document *fz_open_document_z(fz_context *ctx, const char *filename) {
   fz_catch(ctx) { return NULL; }
   return doc;
 }
+
+/* Zig cannot translate pdf_document. */
+int fz_is_pdf_z(fz_context *ctx, fz_document *doc) { return pdf_specifics(ctx, doc) != NULL; }
 
 int fz_count_pages_z(fz_context *ctx, fz_document *doc) {
   int count = 0;
