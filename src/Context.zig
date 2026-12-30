@@ -8,6 +8,7 @@ const Config = @import("config/Config.zig");
 const DocumentHandler = @import("handlers/DocumentHandler.zig");
 const PdfHandler = @import("handlers/PdfHandler.zig");
 const View = @import("View.zig");
+const Graphics = @import("Graphics.zig");
 const Tmux = @import("Tmux.zig");
 const RenderWorker = @import("RenderWorker.zig");
 const ReloadWorker = @import("services/ReloadWorker.zig");
@@ -25,10 +26,38 @@ pub const Event = union(enum) {
     key_press: vaxis.Key,
     mouse: vaxis.Mouse,
     winsize: vaxis.Winsize,
-    reload_ready,
     focus_in,
     focus_out,
     terminate,
+};
+
+// The queue lock prevents lost wakeups between checking and waiting.
+const Wakeup = struct {
+    loop: *vaxis.Loop(Event),
+    pending: bool = false,
+
+    fn notify(context: *anyopaque) void {
+        const self: *Wakeup = @ptrCast(@alignCast(context));
+        const queue = &self.loop.queue;
+        queue.lock();
+        defer queue.unlock();
+        self.pending = true;
+        queue.not_empty.signal();
+    }
+
+    fn wait(self: *Wakeup, delay: ?u64) void {
+        const queue = &self.loop.queue;
+        queue.lock();
+        defer queue.unlock();
+        if (!self.pending and queue.read_index == queue.write_index) {
+            if (delay) |ns| {
+                if (ns > 0) queue.not_empty.timedWait(&queue.mutex, ns) catch {};
+            } else {
+                queue.not_empty.wait(&queue.mutex);
+            }
+        }
+        self.pending = false;
+    }
 };
 
 /// SIGTERM or SIGHUP (shutdown, closed pane) wakes the loop through a pipe: the handler only writes.
@@ -190,21 +219,6 @@ pub const Context = struct {
         self.allocator.free(self.buf);
     }
 
-    fn reloadReady(context: *anyopaque) void {
-        const loop: *vaxis.Loop(Event) = @ptrCast(@alignCast(context));
-        loop.postEvent(.reload_ready);
-    }
-
-    fn stopReloader(reloader: *ReloadWorker, loop: *vaxis.Loop(Event)) void {
-        reloader.beginStop();
-        // The worker may be posting its final notification to a full queue.
-        while (!reloader.stopped.load(.acquire)) {
-            while (loop.tryEvent() != null) {}
-            std.Thread.sleep(std.time.ns_per_ms);
-        }
-        reloader.join();
-    }
-
     pub fn run(self: *Self) !void {
         self.current_mode = .{ .view = ViewMode.init(self) };
         self.view.attach(&self.document_handler.pdf_handler);
@@ -224,6 +238,13 @@ pub const Context = struct {
             try self.tty.writer().writeAll("\x1b[?1004h\x1b[>4;2m");
             if (vaxis.Tty.getWinsize(self.tty.fd)) |ws| loop.postEvent(.{ .winsize = ws }) else |_| {}
         } else {
+            const probe = Graphics.LocalProbe.init(self.allocator);
+            defer {
+                const result = probe.finish(self.allocator);
+                self.view.medium = result.medium;
+                self.view.file_fallback = result.file_fallback;
+            }
+            try probe.send(self.tty.writer());
             try self.vx.queryTerminal(self.tty.writer(), 1 * std.time.ns_per_s);
             if (!self.vx.caps.kitty_graphics) return error.NoGraphicsCapability;
         }
@@ -261,10 +282,13 @@ pub const Context = struct {
             }
         }
 
+        var wakeup = Wakeup{ .loop = &loop };
         var worker: RenderWorker = .{
             .allocator = self.allocator,
             .path = self.document_handler.pdf_handler.path,
             .config = self.config.*,
+            .notify = Wakeup.notify,
+            .notify_context = &wakeup,
         };
         try worker.launch();
         defer worker.stop();
@@ -275,8 +299,8 @@ pub const Context = struct {
             .config = self.config,
             .monitor = self.config.file_monitor,
             .initial = self.document_handler.pdf_handler.snapshot.stamp,
-            .notify = reloadReady,
-            .notify_context = &loop,
+            .notify = Wakeup.notify,
+            .notify_context = &wakeup,
             .delay = ReloadWorker.seconds(self.config.general.retry_delay),
             .timeout = ReloadWorker.seconds(self.config.general.timeout),
             .clock = try std.time.Timer.start(),
@@ -285,7 +309,7 @@ pub const Context = struct {
         self.reloader = &reloader;
         defer {
             self.reloader = null;
-            stopReloader(&reloader, &loop);
+            reloader.stop();
         }
 
         const remote = if (self.socket_path) |path| try Preview.listen(path) else null;
@@ -293,6 +317,9 @@ pub const Context = struct {
             std.posix.close(fd);
             std.fs.cwd().deleteFile(self.socket_path.?) catch {};
         };
+        var watcher: Preview.Watcher = .{};
+        if (remote) |fd| try watcher.start(fd, Wakeup.notify, &wakeup);
+        defer if (remote != null) watcher.stop();
 
         var frame_clock = try std.time.Timer.start();
         var wheel: i64 = 0;
@@ -303,20 +330,13 @@ pub const Context = struct {
             const indicator_delay = self.indicatorDelay();
             var idle_delay = indicator_delay;
             const wheel_delay = if (wheel != 0 and wheel_clock != null) tmux_wheel_interval -| wheel_clock.?.read() else null;
-            for ([_]?u64{ search_delay, self.view.tmuxDelay(), wheel_delay, self.positionDelay() }) |pending| {
+            for ([_]?u64{ search_delay, self.view.imageDelay(), wheel_delay, self.positionDelay() }) |pending| {
                 if (pending) |delay| idle_delay = @min(delay, idle_delay orelse delay);
             }
             if (self.scroll_animation != null) {
                 std.Thread.sleep(scroll_frame_ns -| frame_clock.read());
-            } else if (self.search_task == null and loop.queue.isEmpty() and !worker.waitForWork()) {
-                if (idle_delay) |delay| {
-                    if (delay > 0) std.Thread.sleep(@min(delay, 3 * std.time.ns_per_ms));
-                } else if (remote) |fd| {
-                    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-                    _ = try std.posix.poll(&fds, 20);
-                } else {
-                    loop.pollEvent();
-                }
+            } else if (self.search_task == null) {
+                wakeup.wait(idle_delay);
             }
 
             while (loop.tryEvent()) |event| {
@@ -327,7 +347,7 @@ pub const Context = struct {
                     continue;
                 }
                 if (event == .mouse) self.pointer = event.mouse;
-                if (self.should_quit or event == .reload_ready or (event == .mouse and event.mouse.type == .motion)) continue;
+                if (self.should_quit or (event == .mouse and event.mouse.type == .motion)) continue;
                 if (self.wheelDirection(event)) |direction| {
                     if (wheel != 0 and (wheel > 0) != (direction > 0)) self.flushWheel(&wheel);
                     wheel += direction;
@@ -343,9 +363,15 @@ pub const Context = struct {
             if (self.should_quit) break;
 
             try self.applyReload();
-            if (remote) |fd| self.receiveRemote(fd) catch |err| {
-                self.showMessage("Preview command failed: {s}", .{@errorName(err)});
-            };
+            if (remote) |fd| {
+                const ready = watcher.ready.swap(false, .acquire);
+                if (ready or (self.remote_len != 0 and !self.remote_waiting)) {
+                    self.receiveRemote(fd) catch |err| {
+                        self.showMessage("Preview command failed: {s}", .{@errorName(err)});
+                    };
+                    if (ready) try watcher.rearm();
+                }
+            }
             if (self.indicatorDelay() == 0) try self.endReloadIndicator();
             frame_clock.reset();
             self.advanceScroll();
@@ -509,6 +535,7 @@ pub const Context = struct {
             _ = try self.view.present(buffered, worker, self.current_mode != .index);
         }
         try buffered.flush();
+        try self.view.afterFlush();
         _ = self.arena.reset(.retain_capacity);
     }
 
@@ -584,11 +611,24 @@ pub const Context = struct {
             },
             .winsize => |ws| {
                 self.pointer = null;
+                const previous_cell = self.tmux_cell;
                 if (self.view.transport == .tmux) self.tmux_cell = Tmux.cellSize(self.allocator) orelse self.tmux_cell;
                 self.ui_dirty = true;
                 if (self.current_mode == .view) self.current_mode.view.cancelMouseGesture();
                 self.finishScroll();
-                try self.vx.resize(self.allocator, self.tty.writer(), ws);
+                const screen = self.vx.screen;
+                const same_size = self.view.transport == .tmux and
+                    screen.buf.len > 0 and
+                    screen.width == ws.cols and
+                    screen.height == ws.rows and
+                    screen.width_pix == ws.x_pixel and
+                    screen.height_pix == ws.y_pixel and
+                    std.meta.eql(previous_cell, self.tmux_cell);
+                if (same_size) {
+                    self.vx.queueRefresh();
+                } else {
+                    try self.vx.resize(self.allocator, self.tty.writer(), ws);
+                }
                 self.layoutView();
                 // tmux hooks send SIGWINCH when they show a hidden pane.
                 if (self.view.transport == .tmux) self.view.refreshTmuxImages();
@@ -620,7 +660,7 @@ pub const Context = struct {
                     self.unfocused_hidden = !Tmux.paneShown(self.allocator);
                 }
             },
-            .reload_ready, .terminate => {},
+            .terminate => {},
         }
     }
 

@@ -130,4 +130,17 @@ pub fn build(b: *std.Build) void {
     const run_cmd = b.addRunArtifact(exe);
     if (b.args) |args| run_cmd.addArgs(args);
     b.step("run", "Run the app").dependOn(&run_cmd.step);
+
+    const test_step = b.step("test", "Run the unit tests");
+    for ([_][]const u8{ "src/FastZlib.zig", "src/Graphics.zig" }) |path| {
+        const unit_test = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path(path),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }) });
+        unit_test.root_module.addImport("fastb64z", deps.fastb64z.module("fastb64z"));
+        unit_test.linkSystemLibrary("z");
+        test_step.dependOn(&b.addRunArtifact(unit_test).step);
+    }
 }

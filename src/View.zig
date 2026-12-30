@@ -72,6 +72,7 @@ const LocalImage = struct {
 };
 const replay_delay = 60 * std.time.ns_per_ms;
 const retire_delay = 16 * std.time.ns_per_ms;
+const upload_grace = 100 * std.time.ns_per_ms;
 const Placement = struct { id: u32, x: i32, y: i32, sx: i32, sy: i32, sw: i32, sh: i32 };
 const VisibleStrip = struct { key: TileKey, placement: Placement };
 const Frame = struct {
@@ -90,6 +91,9 @@ const Highlights = struct { selection: u64, search: u64, hit: ?PdfHandler.Hit };
 allocator: std.mem.Allocator,
 config: *Config,
 transport: Transport = .direct,
+medium: Graphics.Medium = .direct,
+file_fallback: bool = false,
+medium_failures: u8 = 0,
 pdf: *PdfHandler = undefined,
 width: i32 = 0,
 height: i32 = 0,
@@ -126,6 +130,7 @@ files: std.AutoHashMap(u32, LocalImage),
 uploads: u64 = 0,
 replay_timer: ?std.time.Timer = null,
 retired_images: std.ArrayList(u32) = .{},
+flushed_retired: std.ArrayList(u32) = .empty,
 retire_timer: ?std.time.Timer = null,
 holding_viewport: bool = false,
 strips: std.ArrayList(VisibleStrip) = .{},
@@ -168,9 +173,12 @@ pub fn deinit(self: *Self, w: *Writer) void {
     var files = self.files.valueIterator();
     while (files.next()) |file| file.image.deinit(self.allocator);
     self.files.deinit();
-    var batch: Graphics.TmuxBatch = .{ .writer = w };
-    self.deleteRetired(&batch) catch {};
-    batch.finish() catch {};
+    if (self.transport == .tmux) {
+        var batch: Graphics.TmuxBatch = .{ .writer = w };
+        self.deleteRetired(&batch) catch {};
+        batch.finish() catch {};
+    }
+    self.flushed_retired.deinit(self.allocator);
     self.retired_images.deinit(self.allocator);
     w.flush() catch {};
     self.layouts.deinit();
@@ -854,12 +862,22 @@ pub fn present(self: *Self, w: *Writer, worker: *RenderWorker, show: bool) !bool
                     try self.tiles.ensureUnusedCapacity(1);
                     const id = self.nextImageId();
                     const image = ready_tile.image.?;
-                    if (image.file != null) {
+                    // Retain names for cleanup on eviction.
+                    if (image.file != null or image.shm != null) {
                         try self.files.putNoClobber(id, .{ .image = image });
-                        ready_tile.image.?.file = null;
-                        ready_tile.image.?.data = .empty;
-                    } else {
+                        ready_tile.image = null;
+                    }
+                    if (self.transport == .direct) {
                         try image.transmit(w, id);
+                        if (image.fell_back) {
+                            self.medium_failures += 1;
+                            if (self.medium_failures >= 3) {
+                                self.medium = if (self.medium == .shm and self.file_fallback) .file else .direct;
+                                self.medium_failures = 0;
+                            }
+                        } else {
+                            self.medium_failures = 0;
+                        }
                     }
                     self.tiles.putAssumeCapacityNoClobber(request.key, .{
                         .id = id,
@@ -879,6 +897,8 @@ pub fn present(self: *Self, w: *Writer, worker: *RenderWorker, show: bool) !bool
             .generation = self.generation,
             .document = self.document,
             .transport = self.transport,
+            .medium = self.medium,
+            .file_fallback = self.file_fallback,
             .snapshot = self.pdf.snapshot,
             .zoom = self.zoom,
             .dual_page = self.pdf.dual_page,
@@ -915,15 +935,15 @@ pub fn present(self: *Self, w: *Writer, worker: *RenderWorker, show: bool) !bool
         var p = strip.placement;
         p.id = tile.id;
         try self.shown.put(p.id, p);
-        if (self.files.getPtr(p.id)) |file| {
-            if (!file.sent or file.refresh) {
+        const tmux_file = if (self.transport == .tmux) self.files.getPtr(p.id) else null;
+        if (tmux_file) |file| {
+            // Offscreen tiles can miss their retry.
+            const missed_retry = file.replay and self.replay_timer == null;
+            if (!file.sent or file.refresh or missed_retry) {
                 try self.sendLocalImage(&batch, p.id, file.image);
                 file.sent = true;
                 file.refresh = false;
                 file.replay = true;
-                self.replay_timer = try std.time.Timer.start();
-            } else if (file.replay and self.replay_timer == null) {
-                self.replay_timer = try std.time.Timer.start();
             }
         }
         const previous = self.placed.get(p.id);
@@ -937,6 +957,7 @@ pub fn present(self: *Self, w: *Writer, worker: *RenderWorker, show: bool) !bool
         }
     }
     try batch.finish();
+    if (batch.started) self.replay_timer = try std.time.Timer.start();
     var it = self.placed.keyIterator();
     while (it.next()) |id| {
         if (self.shown.contains(id.*)) continue;
@@ -1071,6 +1092,11 @@ fn placeHighlight(self: *Self, w: *Writer, rect: c.fz_irect, kind: Overlay, next
 }
 
 fn disposeImage(self: *Self, w: *Writer, id: u32) !void {
+    if (self.transport == .direct) {
+        try Graphics.delete(w, id);
+        if (self.files.contains(id)) try self.retired_images.append(self.allocator, id);
+        return;
+    }
     if (self.files.fetchRemove(id)) |entry| {
         var image = entry.value.image;
         image.deinit(self.allocator);
@@ -1079,9 +1105,25 @@ fn disposeImage(self: *Self, w: *Writer, id: u32) !void {
             try self.retired_images.append(self.allocator, id);
             self.retire_timer = try std.time.Timer.start();
         }
-        return;
     }
-    if (self.transport == .direct) try Graphics.delete(w, id);
+}
+
+// Start the cleanup grace period only after flushing uploads.
+pub fn afterFlush(self: *Self) !void {
+    if (self.transport != .direct) return;
+    if (remaining(&self.retire_timer, upload_grace)) |delay| {
+        if (delay > 0) return;
+        for (self.flushed_retired.items) |id| {
+            var image = self.files.fetchRemove(id).?.value.image;
+            image.deinit(self.allocator);
+        }
+        self.flushed_retired.clearRetainingCapacity();
+        self.retire_timer = null;
+    }
+    if (self.retired_images.items.len > 0) {
+        std.mem.swap(std.ArrayList(u32), &self.retired_images, &self.flushed_retired);
+        self.retire_timer = try std.time.Timer.start();
+    }
 }
 
 fn sendLocalImage(self: *Self, batch: *Graphics.TmuxBatch, id: u32, image: RenderWorker.Image) !void {
@@ -1100,7 +1142,8 @@ fn remaining(timer: *?std.time.Timer, delay: u64) ?u64 {
     return delay -| clock.read();
 }
 
-pub fn tmuxDelay(self: *Self) ?u64 {
+pub fn imageDelay(self: *Self) ?u64 {
+    if (self.transport == .direct) return remaining(&self.retire_timer, upload_grace);
     const replay = remaining(&self.replay_timer, replay_delay);
     const retire = remaining(&self.retire_timer, retire_delay);
     if (replay == null) return retire;
@@ -1108,7 +1151,7 @@ pub fn tmuxDelay(self: *Self) ?u64 {
     return @min(replay.?, retire.?);
 }
 
-/// tmux can drop passthrough while a client redraws; replay new uploads once.
+/// Retry visible tiles because tmux can drop uploads during redraws.
 pub fn maintainTmuxImages(self: *Self, w: *Writer) !void {
     var batch: Graphics.TmuxBatch = .{ .writer = w };
     if (remaining(&self.retire_timer, retire_delay) == 0) try self.deleteRetired(&batch);

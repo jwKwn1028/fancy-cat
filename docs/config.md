@@ -511,7 +511,8 @@ Reload-aware items switch their content based on the file monitor state and the 
 ## Cache
 
 The `Cache` section controls how many rendered parts of pages stay in the terminal
-for reuse.
+for reuse. A local terminal reads them from shared memory or `$TMPDIR`; over SSH
+they go through the connection.
 
 | Property | Type | Description |
 | :--- | :--- | :--- |

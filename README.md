@@ -52,6 +52,7 @@ this operator!`, add `-Dcpu="skylake"`
 These need [Typst](https://typst.app), `pdflatex`, `synctex` and tmux:
 
 ```sh
+zig build test
 typst compile tests/fixtures/test.typ
 for suite in tests/test_*.py; do
   python3 -I "$suite" zig-out/bin/fancy-cat || break

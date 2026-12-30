@@ -3,9 +3,11 @@
 Usage: python3 -I tests/test_tmux.py zig-out/bin/fancy-cat
 """
 import base64
+from collections import Counter
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import signal
@@ -22,6 +24,14 @@ TMUX = shutil.which("tmux")
 FIXTURE = Path(__file__).resolve().parent / "fixtures/test.pdf"
 UPLOAD = b"_Ga=T,t=f,U=1"
 PLACEHOLDER = "\U0010eeee"
+
+
+def check_replay(trace, images):
+    # Check each tile on both sides of tmux.
+    sent = Counter(int(i) for i in re.findall(UPLOAD + rb",i=(\d+),", trace))
+    assert sent and set(sent.values()) == {2}, f"expected two uploads per tile, got {sent}"
+    missing = sent.keys() - images.keys()
+    assert not missing, f"tmux lost both uploads for tiles {missing}"
 
 
 class Terminal(Viewer):
@@ -102,6 +112,13 @@ with tempfile.TemporaryDirectory(prefix="fancy-cat-tmux-test-") as directory:
     def pane(*args):
         return tmux("capture-pane", "-p", *args, "-t", viewer_pane)
 
+    def checked_turn(keys):
+        turn_log = root / "turn.raw"
+        tmux("pipe-pane", "-O", "-t", viewer_pane, "cat > " + shlex.quote(str(turn_log)))
+        term.send(keys, 0.6)
+        tmux("pipe-pane", "-t", viewer_pane)
+        check_replay(turn_log.read_bytes(), term.images)
+
     term = Terminal(TMUX, command[1:] + ["-f", str(tmux_cfg), "new-session", "-s", "viewer",
                                          "sleep 0.25; exec " + shlex.join([BINARY, "--listen", preview_socket,
                                                "--inverse-search", str(callback),
@@ -123,7 +140,7 @@ with tempfile.TemporaryDirectory(prefix="fancy-cat-tmux-test-") as directory:
         term.send("\x1b[<16;50;10m", 0.3)
         assert inverse_log.read_text() == PDF+":3:1", "tmux swallowed Ctrl+click"
 
-        term.send("J", 0.38)
+        checked_turn("J")
         assert "P3/5" in pane(), pane()
         term.send("K", 0.38)
         assert "P2/5" in pane() and PLACEHOLDER in pane(), pane()
@@ -131,7 +148,7 @@ with tempfile.TemporaryDirectory(prefix="fancy-cat-tmux-test-") as directory:
         assert pane().splitlines()[-1].startswith("/"), "prompt was covered by a placeholder"
         term.send("quantum\r", 0.38)
         match_images = set(term.images)
-        term.send("n", 0.6)
+        checked_turn("n")
         assert "P3/5" in pane(), "next match did not move to page 3"
         assert term.images.keys() - match_images, "search did not show a marked strip"
         term.send("\x0f", 0.35)
@@ -245,9 +262,29 @@ with tempfile.TemporaryDirectory(prefix="fancy-cat-tmux-test-") as directory:
         shown = set(term.images)
         term.pump(0.4)
         assert set(term.images) == shown, "the inactive split sent images without a signal"
+        size_before = tmux("display-message", "-p", "-t", "split:1.1", "#{pane_width}x#{pane_height}").strip()
+        # Capture escapes before tmux rewrites them.
+        pane_log = root / "split.raw"
+        tmux("pipe-pane", "-O", "-t", "split:1.1", "cat > " + shlex.quote(str(pane_log)))
+        erase = re.compile(rb"\x1b\[H\x1b\[0?m\x1b\[J")
         os.kill(int(tmux("display-message", "-p", "-t", "split:1.1", "#{pane_pid}")), signal.SIGWINCH)
         term.pump(0.5)
         assert term.images.keys() - shown, "SIGWINCH did not resend the inactive split's images"
+        assert tmux("display-message", "-p", "-t", "split:1.1", "#{pane_width}x#{pane_height}").strip() == size_before, \
+            "same-size SIGWINCH changed pane geometry"
+        assert PLACEHOLDER in tmux("capture-pane", "-p", "-t", "split:1.1"), \
+            "same-size SIGWINCH lost inactive split placeholders"
+        refresh = pane_log.read_bytes()
+        check_replay(refresh, term.images)
+        assert not erase.search(refresh), "same-size SIGWINCH erased the pane"
+        resized_shown = set(term.images)
+        tmux("resize-pane", "-t", "split:1.1", "-x", "35")
+        term.pump(0.6)
+        tmux("pipe-pane", "-t", "split:1.1")
+        assert erase.search(pane_log.read_bytes()[len(refresh):]), "resize erase missing from pane trace"
+        assert tmux("display-message", "-p", "-t", "split:1.1", "#{pane_width}").strip() == "35"
+        assert term.images.keys() - resized_shown and PLACEHOLDER in tmux("capture-pane", "-p", "-t", "split:1.1"), \
+            "real pane resize did not re-render the split"
         tmux("switch-client", "-t", "viewer")
         tmux("kill-session", "-t", "split")
         term.pump(0.6)

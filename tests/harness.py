@@ -29,7 +29,9 @@ def write_png(path, width, height, rgb):
 
 
 class Viewer:
-    def __init__(self, binary, args, env, *, pixel_mouse=False):
+    unlink_uploads = True
+
+    def __init__(self, binary, args, env, *, pixel_mouse=False, allow_shm=None, allow_file=True):
         self.cells = [[" "] * COLS for _ in range(ROWS)]
         self.r = self.c = 0
         self.raw = bytearray()
@@ -40,6 +42,9 @@ class Viewer:
         self.placements = {}  # (id, p) -> (row, col, X, Y, x, y, w, h)
         self.transmits = 0
         self.pixel_mouse = pixel_mouse
+        self.allow_shm = os.path.isdir("/dev/shm") if allow_shm is None else allow_shm
+        self.allow_file = allow_file
+        self.transport_mediums = set()
         # Ignore an outer tmux; test_tmux starts its own.
         env = {k: v for k, v in env.items() if k not in ("TMUX", "TMUX_PANE")}
         pid, fd = pty.fork()
@@ -49,13 +54,43 @@ class Viewer:
         self.pid, self.fd = pid, fd
         self.status = None
 
+    def local_pixels(self, keys, data):
+        name = os.fsdecode(base64.b64decode(data))
+        if keys["t"] == "s":
+            if not self.allow_shm:
+                raise PermissionError
+            assert re.fullmatch(r"/fc-[a-f0-9]{20}", name)
+            path = "/dev/shm" + name
+        else:
+            if not self.allow_file:
+                raise PermissionError
+            assert re.fullmatch(r"tty-graphics-protocol-fancy-cat-[a-f0-9]{32}", os.path.basename(name))
+            path = name
+        with open(path, "rb") as f:
+            pixels = f.read()
+        if keys.get("a") == "q" or self.unlink_uploads:
+            os.unlink(path)
+        if "S" in keys:
+            pixels = pixels[:int(keys["S"])]
+        if keys.get("o") == "z":
+            pixels = zlib.decompress(pixels)
+        assert len(pixels) == int(keys["s"]) * int(keys["v"]) * (int(keys["f"]) // 8)
+        return pixels
+
     def apc(self, body):
         if not body.startswith("G"):
             return
         head, _, data = body[1:].partition(";")
         keys = dict(kv.split("=", 1) for kv in head.split(",") if "=" in kv)
         if keys.get("a") == "q":
-            os.write(self.fd, b"\x1b_Gi=%s;OK\x1b\\" % keys.get("i", "1").encode())
+            reply = b"OK"
+            if keys.get("t") in ("s", "t"):
+                try:
+                    self.local_pixels(keys, data)
+                except OSError:
+                    reply = b"ENOENT:unavailable"
+            if keys.get("q") != "2":
+                os.write(self.fd, b"\x1b_Gi=%s;%s\x1b\\" % (keys.get("i", "1").encode(), reply))
             return
         if keys.get("a") == "p":
             self.shown = int(keys["i"])
@@ -76,6 +111,13 @@ class Viewer:
                 self.placements.clear()
             return
         if "f" in keys:
+            medium = keys.get("t", "d")
+            if medium in ("s", "t"):
+                i, w, h = int(keys["i"]), int(keys["s"]), int(keys["v"])
+                self.images[i] = (w, h, self.local_pixels(keys, data))
+                self.transmits += 1
+                self.transport_mediums.add(medium)
+                return
             self.loading = [int(keys["i"]), int(keys["s"]), int(keys["v"]), [data],
                             int(keys["f"]), keys.get("o")]
         elif self.loading is not None:
@@ -89,6 +131,7 @@ class Viewer:
             self.images[i] = (w, h, pixels)
             self.loading = None
             self.transmits += 1
+            self.transport_mediums.add("d")
 
     def csi(self, params, final):
         if final == "p" and params == "?1016$" and self.pixel_mouse:
@@ -175,6 +218,21 @@ class Viewer:
     def send(self, keys, wait=0.5):
         os.write(self.fd, keys.encode() if isinstance(keys, str) else keys)
         self.pump(wait)
+
+    def check_idle(self):
+        # Allow occasional unrelated wakeups.
+        status = f"/proc/{self.pid}/status"
+        if not os.path.isfile(status):
+            return
+
+        def switches():
+            with open(status) as f:
+                return int(next(line for line in f if line.startswith("voluntary_ctxt_switches:")).split()[1])
+
+        before = switches()
+        self.pump(0.3)
+        delta = switches() - before
+        assert delta < 8, f"viewer woke {delta} times while idle"
 
     def line(self, row):
         return "".join(self.cells[row]).rstrip()

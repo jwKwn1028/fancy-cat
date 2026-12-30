@@ -27,7 +27,6 @@ clock: std.time.Timer,
 mutex: std.Thread.Mutex = .{},
 wake: std.Thread.Condition = .{},
 stopping: std.atomic.Value(bool) = .init(false),
-stopped: std.atomic.Value(bool) = .init(false),
 manual: bool = false,
 notified: bool = false,
 ready: ?Result = null,
@@ -64,14 +63,11 @@ pub fn take(self: *Self) ?Result {
     return self.ready;
 }
 
-pub fn beginStop(self: *Self) void {
+pub fn stop(self: *Self) void {
     self.mutex.lock();
-    defer self.mutex.unlock();
     self.stopping.store(true, .release);
     self.wake.signal();
-}
-
-pub fn join(self: *Self) void {
+    self.mutex.unlock();
     self.thread.join();
     if (self.take()) |value| {
         var result = value;
@@ -106,7 +102,6 @@ fn load(self: *Self) !PdfHandler {
 }
 
 fn run(self: *Self) void {
-    defer self.stopped.store(true, .release);
     const interval = @max(seconds(self.monitor.latency), 10 * std.time.ns_per_ms);
     const retry = @max(self.delay, std.time.ns_per_ms);
     var seen: ?Snapshot.Stamp = self.initial;

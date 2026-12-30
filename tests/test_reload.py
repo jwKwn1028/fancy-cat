@@ -5,6 +5,7 @@ Usage: python3 -I tests/test_reload.py zig-out/bin/fancy-cat
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import subprocess
@@ -106,8 +107,9 @@ with tempfile.TemporaryDirectory(prefix="fancy-cat-test-reload-") as directory:
         delta = bytes(viewer.raw[before:])
         old_delete = min(delta.index(f"\x1b_Ga=d,d=I,i={i},q=2".encode()) for i in snapshot_ids)
         for image, _ in viewer.placements:
-            upload = delta.index(f",i={image},q=2,m=".encode())
-            assert upload < old_delete, "visible contents dropped before a replacement tile arrived"
+            match = re.search(rf"\x1b_Ga=t,[^;\x1b]*,i={image},q=2".encode(), delta)
+            assert match is not None, f"replacement tile {image} upload missing"
+            assert match.start() < old_delete, "visible contents dropped before a replacement tile arrived"
 
         # Past the timeout, keep the last PDF usable and detect the file's return.
         source.unlink()

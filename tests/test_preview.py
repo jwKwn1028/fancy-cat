@@ -58,6 +58,7 @@ Second page.
 
     try:
         v.pump(2)
+        v.check_idle()
         remote("goto-page", "2", "Second page")
         assert v.line(ROWS - 1).strip() == "P2/2"
         assert any(len(data) == 4*w*h for w, h, data in v.images.values()), "missing highlight"

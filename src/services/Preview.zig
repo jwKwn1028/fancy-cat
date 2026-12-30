@@ -45,6 +45,44 @@ pub fn listen(path: []const u8) !posix.socket_t {
     return fd;
 }
 
+/// The UI rearms the watcher after draining each batch.
+pub const Watcher = struct {
+    ready: std.atomic.Value(bool) = .init(false),
+    pipe: [2]posix.fd_t = undefined,
+    thread: std.Thread = undefined,
+
+    pub fn start(self: *Watcher, fd: posix.socket_t, notify: *const fn (*anyopaque) void, context: *anyopaque) !void {
+        self.pipe = try posix.pipe2(.{ .CLOEXEC = true });
+        errdefer for (self.pipe) |end| posix.close(end);
+        self.thread = try std.Thread.spawn(.{}, watch, .{ self, fd, notify, context });
+    }
+
+    pub fn stop(self: *Watcher) void {
+        posix.close(self.pipe[1]);
+        self.thread.join();
+        posix.close(self.pipe[0]);
+    }
+
+    pub fn rearm(self: *Watcher) !void {
+        _ = try posix.write(self.pipe[1], "r");
+    }
+
+    fn watch(self: *Watcher, fd: posix.socket_t, notify: *const fn (*anyopaque) void, context: *anyopaque) void {
+        var fds = [_]posix.pollfd{
+            .{ .fd = fd, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = self.pipe[0], .events = posix.POLL.IN, .revents = 0 },
+        };
+        while (true) {
+            _ = posix.poll(&fds, -1) catch return;
+            if (fds[1].revents != 0 or fds[0].revents & posix.POLL.IN == 0) return;
+            self.ready.store(true, .release);
+            notify(context);
+            var byte: [1]u8 = undefined;
+            if ((posix.read(self.pipe[0], &byte) catch return) == 0) return;
+        }
+    }
+};
+
 pub fn send(allocator: std.mem.Allocator, path: []const u8, args: []const [:0]u8) !void {
     const data = try std.mem.join(allocator, "\x00", args);
     defer allocator.free(data);

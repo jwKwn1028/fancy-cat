@@ -24,6 +24,7 @@ jobs:
           version: 0.15.2
 
       - run: zig build
+      - run: zig build test
   lint:
     runs-on: ubuntu-latest
     steps:

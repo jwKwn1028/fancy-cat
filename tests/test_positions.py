@@ -80,6 +80,7 @@ with tempfile.TemporaryDirectory(prefix="fancy-cat-positions-") as directory:
     viewer = start()
     assert page(viewer) == 1 and saved() is None
     go(viewer, 3)
+    viewer.check_idle()
     viewer.pump(1.5)
     assert saved() == 3, saved()
     os.kill(viewer.pid, signal.SIGKILL)
